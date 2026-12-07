@@ -2,7 +2,7 @@
   "projectId": "nexus",
   "appId": "app_id",
   "apiKey": "API_KEY_TOKEN",
-  "authDomain": "Nexus.firebaseapp.com",
+  "authDomain": "Nexus_firebaseapp",
   "firestoreDatabaseId": "firestore_Database_Id",
   "storageBucket": "auto-protect-secops.firebasestorage.app",
   "messagingSenderId": "messaging_Sender_Id",
