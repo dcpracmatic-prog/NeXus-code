@@ -330,6 +330,53 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AgentSkillToken": {
+      "title": "AgentSkillToken",
+      "description": "Metadata and SHA-256 hash of a user-owned API_KEY_TOKEN_NEXUS for external coding agents (never stores raw secret).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "tokenPrefix": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 24
+        },
+        "tokenHash": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 100
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["full_skill", "verify_only"],
+          "maxLength": 20
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"],
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "label", "tokenPrefix", "tokenHash", "scope", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -356,6 +403,10 @@
     "/apiConnectors/{connectorId}": {
       "schema": { "$ref": "#/entities/ApiConnectorDoc" },
       "description": "External REST API connector definitions (no raw tokens)."
+    },
+    "/agentTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/AgentSkillToken" },
+      "description": "User-owned API_KEY_TOKEN_NEXUS metadata and revocation state for external agent connections."
     }
   }
 }

@@ -70,6 +70,7 @@ export const AttestationView: React.FC<AttestationViewProps> = ({
     setErrorMsg(null);
     setVerifyOutcome(null);
     try {
+      const matchedFile = files.find((f) => f.name === artifactName);
       const res = await fetch("/api/csg/attest", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -77,6 +78,7 @@ export const AttestationView: React.FC<AttestationViewProps> = ({
           project: config.activeDomain,
           domain: config.activeDomain,
           artifact: artifactName,
+          artifactContent: matchedFile?.content || "",
           authorship: authorship.trim() || "Ingeniero NEXUS",
           environment: "NEXUS Sandbox",
           executionDigest: executionDigest || "pending",

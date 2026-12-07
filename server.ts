@@ -23,13 +23,21 @@ app.use(express.json({ limit: "2mb" }));
 const WORKSPACE_ROOT = path.resolve(os.tmpdir(), "nexus-workbench");
 fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
 
+// Per-user isolated execution spaces for external Skill agents
+const SKILL_SPACES_BASE = path.resolve(os.tmpdir(), "nexus-agent-spaces");
+fs.mkdirSync(SKILL_SPACES_BASE, { recursive: true });
+
+function buildSandboxEnv(homeDir: string): Record<string, string> {
+  return {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: homeDir,
+    PYTHONDONTWRITEBYTECODE: "1",
+    LANG: "C.UTF-8",
+  };
+}
+
 // Minimal clean env for sandboxed child processes (never expose server secrets)
-const SANDBOX_ENV = {
-  PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-  HOME: WORKSPACE_ROOT,
-  PYTHONDONTWRITEBYTECODE: "1",
-  LANG: "C.UTF-8",
-};
+const SANDBOX_ENV = buildSandboxEnv(WORKSPACE_ROOT);
 
 // Ed25519 CSG Authority Keypair (in-memory per server instance)
 const csgKeyPair = crypto.generateKeyPairSync("ed25519");
@@ -42,107 +50,248 @@ const csgPublicKeyFingerprint =
     .digest("hex")
     .slice(0, 16);
 
-// Seed default engineering files in WORKSPACE_ROOT if missing
-const DEFAULT_FILES: Record<string, string> = {
-  "morph_mwis.py": `"""MORPH: Solver exacto y heurístico para Maximum Weight Independent Set (MWIS)."""
-from typing import Dict, List, Set, Tuple
+// Firebase Project ID for ID token verification (read from firebase-applet-config.json)
+const FIREBASE_PROJECT_ID: string = (() => {
+  try {
+    const raw = fs.readFileSync(path.join(process.cwd(), "firebase-applet-config.json"), "utf-8");
+    const parsed = JSON.parse(raw) as { projectId?: string };
+    return parsed.projectId || "";
+  } catch {
+    return "";
+  }
+})();
 
-def mwis_exact(weights: List[float], adj: Dict[int, Set[int]]) -> Tuple[float, List[int]]:
-    n = len(weights)
-    best_weight = 0.0
-    best_set: List[int] = []
+// In-memory signing secret for API_KEY_TOKEN_NEXUS (never written to local files)
+const NEXUS_SKILL_SIGNING_SECRET =
+  process.env.NEXUS_SKILL_SIGNING_SECRET || crypto.randomBytes(32).toString("hex");
 
-    def backtrack(idx: int, current_set: List[int], current_w: float, blocked: Set[int]) -> None:
-        nonlocal best_weight, best_set
-        if idx == n:
-            if current_w > best_weight:
-                best_weight = current_w
-                best_set = list(current_set)
-            return
-        backtrack(idx + 1, current_set, current_w, blocked)
-        if idx not in blocked:
-            next_blocked = blocked | adj.get(idx, set())
-            current_set.append(idx)
-            backtrack(idx + 1, current_set, current_w + weights[idx], next_blocked)
-            current_set.pop()
+// Revocation registry (stores only opaque tokenIds, never raw tokens)
+const REVOCATION_FILE = path.join(os.tmpdir(), "nexus-skill-revocations.json");
+const revokedTokenIds = new Set<string>(
+  (() => {
+    try {
+      if (fs.existsSync(REVOCATION_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(REVOCATION_FILE, "utf-8"));
+        return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+    return [];
+  })()
+);
 
-    backtrack(0, [], 0.0, set())
-    return best_weight, sorted(best_set)
-
-def mwis_greedy(weights: List[float], adj: Dict[int, Set[int]]) -> Tuple[float, List[int]]:
-    order = sorted(range(len(weights)), key=lambda i: weights[i] / (len(adj.get(i, set())) + 1), reverse=True)
-    chosen: Set[int] = set()
-    blocked: Set[int] = set()
-    total = 0.0
-    for u in order:
-        if u not in blocked:
-            chosen.add(u)
-            total += weights[u]
-            blocked |= adj.get(u, set())
-    return total, sorted(chosen)
-
-if __name__ == "__main__":
-    w = [4.0, 8.0, 2.0, 7.0, 5.0]
-    g = {0: {1}, 1: {0, 2}, 2: {1, 3}, 3: {2, 4}, 4: {3}}
-    ew, es = mwis_exact(w, g)
-    gw, gs = mwis_greedy(w, g)
-    print(f"Exact MWIS: weight={ew}, nodes={es}")
-    print(f"Greedy MWIS: weight={gw}, nodes={gs}")
-`,
-  "test_morph_mwis.py": `import random
-import unittest
-from morph_mwis import mwis_exact, mwis_greedy
-
-def is_independent_set(nodes, adj):
-    node_set = set(nodes)
-    for u in node_set:
-        if adj.get(u, set()) & node_set:
-            return False
-    return True
-
-class TestMorphMwisInvariants(unittest.TestCase):
-    def test_exact_dominates_greedy_and_is_independent(self):
-        rng = random.Random(42)
-        for _ in range(25):
-            n = 10
-            weights = [round(rng.uniform(1.0, 20.0), 2) for _ in range(n)]
-            adj = {i: set() for i in range(n)}
-            for i in range(n):
-                for j in range(i + 1, n):
-                    if rng.random() < 0.35:
-                        adj[i].add(j)
-                        adj[j].add(i)
-            ew, es = mwis_exact(weights, adj)
-            gw, gs = mwis_greedy(weights, adj)
-            self.assertTrue(is_independent_set(es, adj))
-            self.assertTrue(is_independent_set(gs, adj))
-            self.assertGreaterEqual(ew + 1e-9, gw)
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-`,
-  "morph_v16.cpp": `// MORPH C++ Kernel - Bounded Branch & Bound MWIS Reference
-#include <iostream>
-#include <vector>
-#include <numeric>
-
-int main() {
-    std::vector<double> weights = {4.0, 8.0, 2.0, 7.0, 5.0};
-    double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-    std::cout << "MORPH C++ reference initialized. Total vertex weight=" << total << std::endl;
-    return 0;
-}
-`,
-};
-
-for (const [name, content] of Object.entries(DEFAULT_FILES)) {
-  const target = path.resolve(WORKSPACE_ROOT, name);
-  if (target.startsWith(WORKSPACE_ROOT + path.sep) && !fs.existsSync(target)) {
-    fs.writeFileSync(target, content, "utf-8");
+function persistRevokedTokenId(tokenId: string) {
+  revokedTokenIds.add(tokenId);
+  try {
+    fs.writeFileSync(REVOCATION_FILE, JSON.stringify(Array.from(revokedTokenIds).slice(-2000)), "utf-8");
+  } catch {
+    // Non-fatal
   }
 }
 
-function resolveSafeWorkspacePath(filename: string): string | null {
+let cachedFirebaseCerts: { certs: Record<string, string>; expiresAt: number } = {
+  certs: {},
+  expiresAt: 0,
+};
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && now < cachedFirebaseCerts.expiresAt && Object.keys(cachedFirebaseCerts.certs).length > 0) {
+    return cachedFirebaseCerts.certs;
+  }
+  const resp = await fetch(
+    "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
+    { signal: AbortSignal.timeout(8000) }
+  );
+  if (!resp.ok) {
+    throw new Error("No se pudieron obtener los certificados públicos de autenticación.");
+  }
+  const cacheControl = resp.headers.get("cache-control") || "";
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Number(maxAgeMatch[1]) * 1000 : 3600_000;
+  const certs = (await resp.json()) as Record<string, string>;
+  cachedFirebaseCerts = { certs, expiresAt: now + maxAgeMs };
+  return certs;
+}
+
+function decodeBase64UrlJson<T = Record<string, unknown>>(segment: string): T {
+  const padded = segment.replace(/-/g, "+").replace(/_/g, "/");
+  const jsonStr = Buffer.from(padded, "base64").toString("utf-8");
+  return JSON.parse(jsonStr) as T;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<{ uid: string; email: string; emailVerified: boolean; displayName: string }> {
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error("Configuración de proyecto Firebase no disponible en el servidor.");
+  }
+  const parts = idToken.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Token de sesión inválido.");
+  }
+  const [headerSeg, payloadSeg, sigSeg] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerSeg);
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Algoritmo o identificador de firma inválido.");
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw new Error("Certificado de firma de sesión no encontrado.");
+  }
+
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${headerSeg}.${payloadSeg}`);
+  verifier.end();
+  const sigBuf = Buffer.from(sigSeg.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+  if (!verifier.verify(certPem, sigBuf)) {
+    throw new Error("Firma del token de sesión inválida.");
+  }
+
+  const payload = decodeBase64UrlJson<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    email_verified?: boolean;
+    name?: string;
+  }>(payloadSeg);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error("Audiencia del token de sesión inválida.");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error("Emisor del token de sesión inválido.");
+  }
+  if (!payload.sub || typeof payload.sub !== "string" || payload.sub.length > 128) {
+    throw new Error("Identificador de usuario ausente.");
+  }
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new Error("La sesión ha expirado. Vuelve a iniciar sesión.");
+  }
+  if (payload.email_verified !== true) {
+    throw new Error("Debes verificar tu correo electrónico antes de generar una API_KEY_TOKEN_NEXUS.");
+  }
+
+  return {
+    uid: payload.sub,
+    email: String(payload.email || ""),
+    emailVerified: true,
+    displayName: String(payload.name || payload.email?.split("@")[0] || "Ingeniero NEXUS"),
+  };
+}
+
+export type SkillTokenScope = "full_skill" | "verify_only";
+
+interface NexusSkillTokenPayload {
+  v: 1;
+  tid: string;
+  uid: string;
+  label: string;
+  scope: SkillTokenScope;
+  iat: number;
+}
+
+function issueNexusSkillToken(params: {
+  uid: string;
+  label: string;
+  scope: SkillTokenScope;
+}): {
+  token: string;
+  tokenId: string;
+  tokenPrefix: string;
+  tokenHash: string;
+  createdAt: string;
+} {
+  const tokenId = `nxs_${Date.now().toString(36)}_${crypto.randomBytes(6).toString("hex")}`;
+  const payload: NexusSkillTokenPayload = {
+    v: 1,
+    tid: tokenId,
+    uid: params.uid,
+    label: params.label.slice(0, 80),
+    scope: params.scope,
+    iat: Math.floor(Date.now() / 1000),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf-8").toString("base64url");
+  const sigB64 = crypto
+    .createHmac("sha256", NEXUS_SKILL_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest("base64url");
+  const token = `nxs_live_${payloadB64}.${sigB64}`;
+  const tokenHash = sha256Hex(token);
+  const tokenPrefix = `${token.slice(0, 16)}...`;
+  return {
+    token,
+    tokenId,
+    tokenPrefix,
+    tokenHash,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function verifyNexusSkillToken(rawToken: string): NexusSkillTokenPayload | null {
+  if (!rawToken || typeof rawToken !== "string") return null;
+  const trimmed = rawToken.trim();
+  if (!trimmed.startsWith("nxs_live_")) return null;
+  const body = trimmed.slice("nxs_live_".length);
+  const dotIdx = body.indexOf(".");
+  if (dotIdx <= 0) return null;
+
+  const payloadB64 = body.slice(0, dotIdx);
+  const sigB64 = body.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac("sha256", NEXUS_SKILL_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest("base64url");
+
+  const sigBuf = Buffer.from(sigB64, "utf-8");
+  const expectedBuf = Buffer.from(expectedSig, "utf-8");
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = decodeBase64UrlJson<NexusSkillTokenPayload>(payloadB64);
+    if (
+      parsed.v !== 1 ||
+      !parsed.tid ||
+      !parsed.uid ||
+      (parsed.scope !== "full_skill" && parsed.scope !== "verify_only")
+    ) {
+      return null;
+    }
+    if (revokedTokenIds.has(parsed.tid)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function getUserSkillWorkspaceRoot(uid: string): string {
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120) || "default_agent_user";
+  const resolved = path.resolve(SKILL_SPACES_BASE, safeUid);
+  if (!resolved.startsWith(SKILL_SPACES_BASE + path.sep)) {
+    throw new Error("Espacio de ejecución inválido.");
+  }
+  fs.mkdirSync(resolved, { recursive: true });
+  return resolved;
+}
+
+function resolveSafePathInRoot(rootDir: string, filename: string): string | null {
   if (!filename || typeof filename !== "string") return null;
   const cleaned = filename.trim().replace(/^\/+/, "");
   if (!cleaned || cleaned.includes("\\") || cleaned.includes("\0")) return null;
@@ -150,9 +299,152 @@ function resolveSafeWorkspacePath(filename: string): string | null {
   if (segments.some((s) => !s || s === "." || s === ".." || !/^[a-zA-Z0-9._-]+$/.test(s))) {
     return null;
   }
-  const resolved = path.resolve(WORKSPACE_ROOT, ...segments);
-  if (!resolved.startsWith(WORKSPACE_ROOT + path.sep)) return null;
+  const resolved = path.resolve(rootDir, ...segments);
+  if (!resolved.startsWith(rootDir + path.sep)) return null;
   return resolved;
+}
+
+function resolveSafeWorkspacePath(filename: string): string | null {
+  return resolveSafePathInRoot(WORKSPACE_ROOT, filename);
+}
+
+function walkWorkspaceFiles(dir: string = WORKSPACE_ROOT, baseDir: string = WORKSPACE_ROOT): string[] {
+  const collected: string[] = [];
+  if (!fs.existsSync(dir)) return collected;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name === "node_modules" || entry.name === ".git" || entry.name === "__pycache__") {
+      continue;
+    }
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collected.push(...walkWorkspaceFiles(full, baseDir));
+    } else if (entry.isFile()) {
+      if (entry.name.startsWith("_") || entry.name.endsWith("_bin")) continue;
+      collected.push(path.relative(baseDir, full).replace(/\\/g, "/"));
+    }
+  }
+  return collected.sort();
+}
+
+interface SecurityFinding {
+  file: string;
+  line: number;
+  severity: "high" | "medium";
+  message: string;
+}
+
+function scanCodeSecurity(files: Array<{ name: string; content: string }>): SecurityFinding[] {
+  const findings: SecurityFinding[] = [];
+  const rules: Array<{ regex: RegExp; severity: "high" | "medium"; message: string }> = [
+    { regex: /\bAIza[0-9A-Za-z\-_]{20,}/, severity: "high", message: "Posible clave de API incrustada en código fuente." },
+    { regex: /\bsk-[A-Za-z0-9]{20,}/, severity: "high", message: "Posible token privado incrustado en el código." },
+    { regex: /\bghp_[A-Za-z0-9]{20,}/, severity: "high", message: "Posible token de acceso personal incrustado." },
+    { regex: /\bAKIA[0-9A-Z]{16}\b/, severity: "high", message: "Posible credencial de nube incrustada." },
+    { regex: /\b(eval|exec)\s*\(/, severity: "high", message: "Ejecución dinámica de cadenas con eval/exec." },
+    { regex: /\bos\.system\s*\(/, severity: "high", message: "Invocación directa de shell del sistema (os.system)." },
+    { regex: /shell\s*=\s*True/, severity: "high", message: "Subproceso con shell=True habilitado." },
+    { regex: /child_process.*exec\s*\(/, severity: "medium", message: "Uso de exec con shell en Node.js; prefiere execFile sin shell." },
+    { regex: /\.innerHTML\s*=|dangerouslySetInnerHTML/, severity: "medium", message: "Inserción directa de HTML sin sanitización automática." },
+  ];
+
+  for (const f of files) {
+    const lines = (f.content || "").split("\n");
+    lines.forEach((lineText, idx) => {
+      for (const rule of rules) {
+        if (rule.regex.test(lineText)) {
+          findings.push({
+            file: f.name,
+            line: idx + 1,
+            severity: rule.severity,
+            message: rule.message,
+          });
+        }
+      }
+    });
+  }
+  return findings.slice(0, 25);
+}
+
+function countTestAssertions(code: string): number {
+  if (!code) return 0;
+  const matches = code.match(/\b(assert\w*|expect|should)\b\s*(\(|\.|[a-zA-Z0-9_])/g);
+  return matches ? matches.length : 0;
+}
+
+interface DiffHunkLine {
+  type: "ctx" | "add" | "del";
+  text: string;
+}
+
+function computeLineDiff(before: string, after: string): {
+  added: number;
+  removed: number;
+  hunks: DiffHunkLine[];
+} {
+  const a = before ? before.split("\n") : [];
+  const b = after ? after.split("\n") : [];
+  const m = a.length;
+  const n = b.length;
+
+  // Fallback for very large files to keep O(1) memory bounded
+  if (m * n > 120_000) {
+    const hunks: DiffHunkLine[] = [
+      ...a.slice(0, 25).map((text) => ({ type: "del" as const, text })),
+      ...b.slice(0, 35).map((text) => ({ type: "add" as const, text })),
+    ];
+    return { added: n, removed: m, hunks };
+  }
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) dp[i][j] = dp[i + 1][j + 1] + 1;
+      else dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+
+  const raw: DiffHunkLine[] = [];
+  let i = 0;
+  let j = 0;
+  let added = 0;
+  let removed = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      raw.push({ type: "ctx", text: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      raw.push({ type: "del", text: a[i] });
+      removed++;
+      i++;
+    } else {
+      raw.push({ type: "add", text: b[j] });
+      added++;
+      j++;
+    }
+  }
+  while (i < m) {
+    raw.push({ type: "del", text: a[i++] });
+    removed++;
+  }
+  while (j < n) {
+    raw.push({ type: "add", text: b[j++] });
+    added++;
+  }
+
+  // Keep only changed lines with 1 line of surrounding context
+  const keep = new Set<number>();
+  raw.forEach((line, idx) => {
+    if (line.type !== "ctx") {
+      if (idx > 0) keep.add(idx - 1);
+      keep.add(idx);
+      if (idx + 1 < raw.length) keep.add(idx + 1);
+    }
+  });
+
+  const hunks = raw.filter((_, idx) => keep.has(idx)).slice(0, 80);
+  return { added, removed, hunks };
 }
 
 function isPrivateIpAddress(ip: string): boolean {
@@ -282,6 +574,8 @@ app.get("/api/health", async (_req, res) => {
     status: "ok",
     serverTime: new Date().toISOString(),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    groqConfigured: Boolean(process.env.GROQ_API_KEY),
+    openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY),
     pythonVersion,
     nodeVersion: process.version,
     csgPublicKeyFingerprint,
@@ -378,28 +672,71 @@ app.post("/api/workbench/execute-cell", async (req, res) => {
   }
 });
 
-// Controlled Engineering Terminal (allowlisted tools only, shell: false)
-app.post("/api/workbench/terminal", async (req, res) => {
-  const { command = "", environment = "localhost" } = req.body as {
-    command?: string;
-    environment?: "localhost" | "render" | "external";
+// Fast Multi-File Codebase Search (grep-style inside confined workspace)
+app.post("/api/workbench/search", (req, res) => {
+  const { query = "", files } = req.body as {
+    query?: string;
+    files?: Array<{ name: string; content: string }>;
   };
+  const q = String(query).trim();
+  if (!q) {
+    return res.json({ matches: [], filesSearched: 0 });
+  }
+  const lowerQ = q.toLowerCase();
+  const sourceList: Array<{ name: string; content: string }> = Array.isArray(files)
+    ? files.filter((f) => typeof f?.name === "string" && typeof f?.content === "string")
+    : walkWorkspaceFiles(WORKSPACE_ROOT).map((rel) => ({
+        name: rel,
+        content: fs.readFileSync(path.resolve(WORKSPACE_ROOT, rel), "utf-8"),
+      }));
 
+  const matches: Array<{ file: string; line: number; preview: string }> = [];
+  for (const f of sourceList) {
+    const lines = f.content.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].toLowerCase().includes(lowerQ)) {
+        matches.push({
+          file: f.name,
+          line: i + 1,
+          preview: lines[i].trim().slice(0, 140),
+        });
+        if (matches.length >= 80) break;
+      }
+    }
+    if (matches.length >= 80) break;
+  }
+
+  res.json({ matches, filesSearched: sourceList.length });
+});
+
+async function runControlledCommandInRoot(
+  rootDir: string,
+  command: string,
+  environment: "localhost" | "render" | "external" = "localhost"
+) {
   const trimmed = command.trim();
+  const sandboxEnv = buildSandboxEnv(rootDir);
   if (!trimmed) {
-    return res.status(400).json({ error: "Comando vacío." });
+    return {
+      exitCode: 1,
+      stdout: [],
+      stderr: ["Comando vacío."],
+      durationMs: 0,
+      environment,
+      timestamp: new Date().toISOString(),
+    };
   }
 
   const policy = checkCommandPolicy(trimmed);
   if (!policy.allowed) {
-    return res.json({
+    return {
       exitCode: 126,
       stdout: [],
       stderr: [`[POLICY GATE BLOCKED] ${policy.explanation}`, ...policy.rulesViolated],
       durationMs: 2,
       environment,
       timestamp: new Date().toISOString(),
-    });
+    };
   }
 
   const tokens = trimmed.split(/\s+/);
@@ -408,272 +745,361 @@ app.post("/api/workbench/terminal", async (req, res) => {
 
   try {
     if (bin === "ls") {
-      const files = fs.readdirSync(WORKSPACE_ROOT).filter((f) => !f.startsWith("_"));
-      return res.json({
+      const files = walkWorkspaceFiles(rootDir, rootDir);
+      return {
         exitCode: 0,
-        stdout: files,
+        stdout: files.length > 0 ? files : ["(workspace vacío)"],
         stderr: [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
+    }
+
+    if (bin === "grep") {
+      const term = tokens.slice(1).join(" ").replace(/^['"]|['"]$/g, "").trim();
+      if (!term) {
+        return {
+          exitCode: 1,
+          stdout: [],
+          stderr: ["Uso: grep <texto>"],
+          durationMs: Date.now() - t0,
+          environment,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      const lowerTerm = term.toLowerCase();
+      const out: string[] = [];
+      for (const rel of walkWorkspaceFiles(rootDir, rootDir)) {
+        const lines = fs.readFileSync(path.resolve(rootDir, rel), "utf-8").split("\n");
+        lines.forEach((lineText, idx) => {
+          if (lineText.toLowerCase().includes(lowerTerm) && out.length < 60) {
+            out.push(`${rel}:${idx + 1}: ${lineText.trim().slice(0, 120)}`);
+          }
+        });
+      }
+      return {
+        exitCode: out.length > 0 ? 0 : 1,
+        stdout: out.length > 0 ? out : [`Sin coincidencias para '${term}'.`],
+        stderr: [],
+        durationMs: Date.now() - t0,
+        environment,
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    if (bin === "rm" && tokens[1]) {
+      const safeTarget = resolveSafePathInRoot(rootDir, tokens[1]);
+      if (!safeTarget || !fs.existsSync(safeTarget) || fs.statSync(safeTarget).isDirectory()) {
+        return {
+          exitCode: 1,
+          stdout: [],
+          stderr: [`rm: no se encontró el archivo '${tokens[1]}' en el workspace.`],
+          durationMs: Date.now() - t0,
+          environment,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      fs.unlinkSync(safeTarget);
+      return {
+        exitCode: 0,
+        stdout: [`Archivo eliminado del sandbox: ${tokens[1]}`],
+        stderr: [],
+        durationMs: Date.now() - t0,
+        environment,
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    if (bin === "tsc") {
+      const tsFiles = walkWorkspaceFiles(rootDir, rootDir).filter(
+        (f) => f.endsWith(".ts") || f.endsWith(".tsx")
+      );
+      if (tsFiles.length === 0) {
+        return {
+          exitCode: 0,
+          stdout: ["No hay archivos .ts/.tsx en el workspace para verificar."],
+          stderr: [],
+          durationMs: Date.now() - t0,
+          environment,
+          timestamp: new Date().toISOString(),
+        };
+      }
+      const tscBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsc");
+      const runnerCmd = fs.existsSync(tscBin) ? tscBin : "tsc";
+      const { stdout, stderr } = await execFileAsync(
+        runnerCmd,
+        ["--noEmit", "--target", "ES2022", "--module", "ESNext", "--moduleResolution", "bundler", "--skipLibCheck", ...tsFiles],
+        { cwd: rootDir, timeout: 10000, env: sandboxEnv }
+      );
+      return {
+        exitCode: 0,
+        stdout: stdout.trim() ? stdout.trim().split("\n") : [`tsc --noEmit OK (${tsFiles.length} archivos verificados)`],
+        stderr: stderr ? stderr.trim().split("\n") : [],
+        durationMs: Date.now() - t0,
+        environment,
+        timestamp: new Date().toISOString(),
+      };
     }
 
     if (bin === "pwd") {
-      return res.json({
+      return {
         exitCode: 0,
-        stdout: ["/sandbox/nexus-workbench"],
+        stdout: ["/sandbox/" + path.basename(rootDir)],
         stderr: [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "cat" && tokens[1]) {
-      const safeFile = resolveSafeWorkspacePath(tokens[1]);
+      const safeFile = resolveSafePathInRoot(rootDir, tokens[1]);
       if (!safeFile || !fs.existsSync(safeFile)) {
-        return res.json({
+        return {
           exitCode: 1,
           stdout: [],
           stderr: [`cat: ${tokens[1]}: archivo no encontrado en workspace confinado`],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
       const content = fs.readFileSync(safeFile, "utf-8");
-      return res.json({
+      return {
         exitCode: 0,
         stdout: content.split("\n"),
         stderr: [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "python3" || bin === "python") {
       if (tokens[1] === "--version") {
-        const { stdout } = await execFileAsync("python3", ["--version"], { timeout: 2000, env: SANDBOX_ENV });
-        return res.json({
+        const { stdout } = await execFileAsync("python3", ["--version"], { timeout: 2000, env: sandboxEnv });
+        return {
           exitCode: 0,
           stdout: [stdout.trim()],
           stderr: [],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
 
       if (tokens[1] === "-m" && tokens[2] === "unittest") {
-        const target = tokens[3] ? resolveSafeWorkspacePath(tokens[3]) : resolveSafeWorkspacePath("test_morph_mwis.py");
+        const target = tokens[3] ? resolveSafePathInRoot(rootDir, tokens[3]) : resolveSafePathInRoot(rootDir, "test_morph_mwis.py");
         if (!target || !fs.existsSync(target)) {
-          return res.json({
+          return {
             exitCode: 1,
             stdout: [],
             stderr: ["Archivo de pruebas no encontrado en el workspace."],
             durationMs: Date.now() - t0,
             environment,
             timestamp: new Date().toISOString(),
-          });
+          };
         }
         const { stdout, stderr } = await execFileAsync(
           "python3",
-          ["-m", "unittest", path.basename(target), "-v"],
-          { cwd: WORKSPACE_ROOT, timeout: 5000, env: SANDBOX_ENV }
+          ["-m", "unittest", path.relative(rootDir, target), "-v"],
+          { cwd: rootDir, timeout: 6000, env: sandboxEnv }
         );
-        return res.json({
+        return {
           exitCode: 0,
           stdout: stdout ? stdout.split("\n") : [],
           stderr: stderr ? stderr.split("\n") : [],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
 
-      const target = tokens[1] ? resolveSafeWorkspacePath(tokens[1]) : null;
+      const target = tokens[1] ? resolveSafePathInRoot(rootDir, tokens[1]) : null;
       if (!target || !fs.existsSync(target)) {
-        return res.json({
+        return {
           exitCode: 1,
           stdout: [],
           stderr: [`python3: archivo '${tokens[1] || ""}' no permitido o inexistente en workspace.`],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
 
-      const { stdout, stderr } = await execFileAsync("python3", [path.basename(target)], {
-        cwd: WORKSPACE_ROOT,
-        timeout: 5000,
-        env: SANDBOX_ENV,
+      const { stdout, stderr } = await execFileAsync("python3", [path.relative(rootDir, target)], {
+        cwd: rootDir,
+        timeout: 6000,
+        env: sandboxEnv,
       });
-      return res.json({
+      return {
         exitCode: 0,
         stdout: stdout ? stdout.trim().split("\n") : [],
         stderr: stderr ? stderr.trim().split("\n") : [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "g++") {
-      const sourceFile = tokens[1] ? resolveSafeWorkspacePath(tokens[1]) : resolveSafeWorkspacePath("morph_v16.cpp");
+      const sourceFile = tokens[1] ? resolveSafePathInRoot(rootDir, tokens[1]) : resolveSafePathInRoot(rootDir, "morph_v16.cpp");
       if (!sourceFile || !fs.existsSync(sourceFile)) {
-        return res.json({
+        return {
           exitCode: 1,
           stdout: [],
           stderr: ["Archivo fuente C++ no encontrado en workspace."],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
-      const outBin = path.resolve(WORKSPACE_ROOT, "morph_cpp_bin");
-      await execFileAsync("g++", ["-O2", "-std=c++17", path.basename(sourceFile), "-o", outBin], {
-        cwd: WORKSPACE_ROOT,
-        timeout: 5000,
-        env: SANDBOX_ENV,
+      const outBin = path.resolve(rootDir, "_cpp_exec_bin");
+      await execFileAsync("g++", ["-O2", "-std=c++17", path.relative(rootDir, sourceFile), "-o", outBin], {
+        cwd: rootDir,
+        timeout: 6000,
+        env: sandboxEnv,
       });
       const { stdout, stderr } = await execFileAsync(outBin, [], {
-        cwd: WORKSPACE_ROOT,
-        timeout: 3000,
-        env: SANDBOX_ENV,
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
       });
-      return res.json({
+      return {
         exitCode: 0,
         stdout: [`g++ -O2 -std=c++17 ${path.basename(sourceFile)} -> compilado OK`, ...stdout.trim().split("\n")],
         stderr: stderr ? stderr.trim().split("\n") : [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "node") {
       if (tokens[1] === "--version") {
-        return res.json({
+        return {
           exitCode: 0,
           stdout: [process.version],
           stderr: [],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
-      const target = tokens[1] ? resolveSafeWorkspacePath(tokens[1]) : null;
+      const target = tokens[1] ? resolveSafePathInRoot(rootDir, tokens[1]) : null;
       if (!target || !fs.existsSync(target)) {
-        return res.json({
+        return {
           exitCode: 1,
           stdout: [],
           stderr: [`node: archivo '${tokens[1] || ""}' no encontrado en workspace.`],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
-      const { stdout, stderr } = await execFileAsync("node", [path.relative(WORKSPACE_ROOT, target)], {
-        cwd: WORKSPACE_ROOT,
-        timeout: 5000,
-        env: SANDBOX_ENV,
+      const { stdout, stderr } = await execFileAsync("node", [path.relative(rootDir, target)], {
+        cwd: rootDir,
+        timeout: 6000,
+        env: sandboxEnv,
       });
-      return res.json({
+      return {
         exitCode: 0,
         stdout: stdout ? stdout.trim().split("\n") : [],
         stderr: stderr ? stderr.trim().split("\n") : [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "tsx" && tokens[1]) {
-      const target = resolveSafeWorkspacePath(tokens[1]);
+      const target = resolveSafePathInRoot(rootDir, tokens[1]);
       if (!target || !fs.existsSync(target)) {
-        return res.json({
+        return {
           exitCode: 1,
           stdout: [],
           stderr: [`tsx: archivo '${tokens[1]}' no encontrado en workspace.`],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
       const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
       const runnerCmd = fs.existsSync(tsxBin) ? tsxBin : "tsx";
-      const { stdout, stderr } = await execFileAsync(runnerCmd, [path.relative(WORKSPACE_ROOT, target)], {
-        cwd: WORKSPACE_ROOT,
+      const { stdout, stderr } = await execFileAsync(runnerCmd, [path.relative(rootDir, target)], {
+        cwd: rootDir,
         timeout: 8000,
-        env: SANDBOX_ENV,
+        env: sandboxEnv,
       });
-      return res.json({
+      return {
         exitCode: 0,
         stdout: stdout ? stdout.trim().split("\n") : [],
         stderr: stderr ? stderr.trim().split("\n") : [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "gcc" && tokens[1]) {
-      const sourceFile = resolveSafeWorkspacePath(tokens[1]);
+      const sourceFile = resolveSafePathInRoot(rootDir, tokens[1]);
       if (!sourceFile || !fs.existsSync(sourceFile)) {
-        return res.json({
+        return {
           exitCode: 1,
           stdout: [],
           stderr: ["Archivo fuente C no encontrado en workspace."],
           durationMs: Date.now() - t0,
           environment,
           timestamp: new Date().toISOString(),
-        });
+        };
       }
-      const outBin = path.resolve(WORKSPACE_ROOT, "c_term_bin");
-      await execFileAsync("gcc", ["-O2", "-std=c11", path.relative(WORKSPACE_ROOT, sourceFile), "-o", outBin], {
-        cwd: WORKSPACE_ROOT,
-        timeout: 5000,
-        env: SANDBOX_ENV,
+      const outBin = path.resolve(rootDir, "_c_exec_bin");
+      await execFileAsync("gcc", ["-O2", "-std=c11", path.relative(rootDir, sourceFile), "-o", outBin], {
+        cwd: rootDir,
+        timeout: 6000,
+        env: sandboxEnv,
       });
       const { stdout, stderr } = await execFileAsync(outBin, [], {
-        cwd: WORKSPACE_ROOT,
-        timeout: 3000,
-        env: SANDBOX_ENV,
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
       });
-      return res.json({
+      return {
         exitCode: 0,
         stdout: [`gcc -O2 -std=c11 ${tokens[1]} -> compilado OK`, ...stdout.trim().split("\n")],
         stderr: stderr ? stderr.trim().split("\n") : [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
     if (bin === "help") {
-      return res.json({
+      return {
         exitCode: 0,
         stdout: [
           "Comandos permitidos en Terminal Controlada NEXUS:",
-          "  ls                                 Listar archivos del workspace",
+          "  ls                                 Listar todos los archivos del workspace",
+          "  grep <texto>                       Buscar texto o símbolos en todo el proyecto",
           "  cat <archivo>                      Inspeccionar archivo",
+          "  rm <archivo>                       Eliminar archivo individual del sandbox",
           "  pwd                                Directorio confinado actual",
           "  python3 <archivo.py>               Ejecutar script Python 3.11 real",
           "  python3 -m unittest <test.py>      Ejecutar suite de pruebas unittest",
           "  node <archivo.mjs|js>              Ejecutar JavaScript / Node.js",
           "  tsx <archivo.ts>                   Ejecutar TypeScript directamente",
+          "  tsc                                Verificar tipos TypeScript (--noEmit)",
           "  gcc <archivo.c> | g++ <arch.cpp>   Compilar y ejecutar binario C/C++",
         ],
         stderr: [],
         durationMs: Date.now() - t0,
         environment,
         timestamp: new Date().toISOString(),
-      });
+      };
     }
 
-    return res.json({
+    return {
       exitCode: 127,
       stdout: [],
       stderr: [
@@ -682,20 +1108,35 @@ app.post("/api/workbench/terminal", async (req, res) => {
       durationMs: Date.now() - t0,
       environment,
       timestamp: new Date().toISOString(),
-    });
+    };
   } catch (err: any) {
-    return res.json({
+    return {
       exitCode: typeof err.code === "number" ? err.code : 1,
       stdout: (err.stdout || "").toString().trim().split("\n").filter(Boolean),
       stderr: (err.stderr || err.message || "Error de ejecución").toString().trim().split("\n").filter(Boolean),
       durationMs: Date.now() - t0,
       environment,
       timestamp: new Date().toISOString(),
-    });
+    };
   }
+}
+
+// Controlled Engineering Terminal (allowlisted tools only, shell: false)
+app.post("/api/workbench/terminal", async (req, res) => {
+  const { command = "", environment = "localhost" } = req.body as {
+    command?: string;
+    environment?: "localhost" | "render" | "external";
+  };
+
+  if (!command.trim()) {
+    return res.status(400).json({ error: "Comando vacío." });
+  }
+
+  const out = await runControlledCommandInRoot(WORKSPACE_ROOT, command, environment);
+  res.json(out);
 });
 
-// LLM Gateway: Intelligent task routing (Never uses LLM as formal judge)
+// LLM Gateway: Intelligent multi-provider task routing (Never uses LLM as formal judge)
 app.post("/api/llm/route", async (req, res) => {
   const { task = "complex_code", prompt = "", codeContext = "", preferredProvider = "google" } = req.body as {
     task?: string;
@@ -706,11 +1147,11 @@ app.post("/api/llm/route", async (req, res) => {
 
   if (task === "formal_validation") {
     return res.json({
-      routedTo: "NEXUS Formal Verification Engine (Z3 · Hypothesis · CBMC · Lean 4)",
+      routedTo: "NEXUS Formal Verification Engine (V1–V7)",
       usesLlm: false,
       modelUsed: "none (deterministic-verifiers)",
       responseText:
-        "Regla de diseño aplicada: La validación formal nunca se delega a un LLM. Redirige esta tarea al panel de Verificación (V1–V7) para ejecutar análisis estático, pruebas de propiedades y solvers.",
+        "Regla de diseño aplicada: La validación formal nunca se delega a un LLM. Ejecuta la Escalera V1–V7 en Auditoría para comprobar sintaxis, tipos, pruebas unitarias, propiedades y reproducibilidad.",
     });
   }
 
@@ -720,6 +1161,82 @@ app.post("/api/llm/route", async (req, res) => {
         "Ollama Local (http://localhost:11434) requiere conexión saliente desde NEXUS Local Runner en tu equipo.",
       routedTo: "Ollama Local via Local Runner",
     });
+  }
+
+  const systemPrompt = `Eres el LLM Gateway de NEXUS, un entorno de ingeniería computacional verificable.
+Responde en español técnico conciso.
+Principios obligatorios:
+1. Puedes proponer código, parches, hipótesis y pruebas.
+2. Nunca declares un algoritmo o cambio como "validado formalmente" por ti mismo; indica qué verificación (V1-V7) debe comprobarlo.`;
+
+  const userContent = `Tarea de ingeniería: ${task}\nSolicitud: ${prompt}\nContexto de código/datos:\n${codeContext.slice(0, 6000)}`;
+
+  // Optional Groq routing when GROQ_API_KEY is configured in server env
+  if (preferredProvider === "groq" && process.env.GROQ_API_KEY) {
+    try {
+      const modelId = task === "detect_bugs" || task === "refactor" ? "qwen-2.5-coder-32b" : "llama-3.3-70b-versatile";
+      const groqRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userContent },
+          ],
+          temperature: 0.2,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const groqJson = (await groqRes.json()) as any;
+      if (groqRes.ok && groqJson?.choices?.[0]?.message?.content) {
+        return res.json({
+          routedTo: `Groq Cloud (${modelId})`,
+          usesLlm: true,
+          modelUsed: modelId,
+          responseText: groqJson.choices[0].message.content,
+        });
+      }
+    } catch (err) {
+      console.warn("Groq fallback to Gemini:", err);
+    }
+  }
+
+  // Optional OpenRouter routing when OPENROUTER_API_KEY is configured in server env
+  if (preferredProvider === "openrouter" && process.env.OPENROUTER_API_KEY) {
+    try {
+      const modelId = task === "refactor" ? "qwen/qwen3-coder:free" : "deepseek/deepseek-r1:free";
+      const orRes = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        },
+        body: JSON.stringify({
+          model: modelId,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userContent },
+          ],
+          temperature: 0.2,
+        }),
+        signal: AbortSignal.timeout(25000),
+      });
+      const orJson = (await orRes.json()) as any;
+      if (orRes.ok && orJson?.choices?.[0]?.message?.content) {
+        return res.json({
+          routedTo: `OpenRouter (${modelId})`,
+          usesLlm: true,
+          modelUsed: modelId,
+          responseText: orJson.choices[0].message.content,
+        });
+      }
+    } catch (err) {
+      console.warn("OpenRouter fallback to Gemini:", err);
+    }
   }
 
   const ai = getGeminiClient();
@@ -732,25 +1249,22 @@ app.post("/api/llm/route", async (req, res) => {
 
   const isFastTask = task === "explain_code" || task === "analyze_results";
   const modelName = isFastTask ? "gemini-3.1-flash-lite" : "gemini-4-hydrogen";
+  const fallbackNote =
+    preferredProvider === "groq" || preferredProvider === "openrouter"
+      ? ` (fallback desde ${preferredProvider})`
+      : "";
 
   try {
     const response = await ai.models.generateContent({
       model: modelName,
-      contents: `Tarea de ingeniería: ${task}
-Solicitud: ${prompt}
-Contexto de código/datos:
-${codeContext.slice(0, 6000)}`,
+      contents: userContent,
       config: {
-        systemInstruction: `Eres el LLM Gateway de NEXUS, un entorno de ingeniería computacional verificable.
-Responde en español técnico conciso.
-Principios obligatorios:
-1. Puedes proponer código, parches, hipótesis y pruebas.
-2. Nunca declares un algoritmo o cambio como "validado formalmente" por ti mismo; indica qué verificación (V1-V7) debe comprobarlo.`,
+        systemInstruction: systemPrompt,
       },
     });
 
     res.json({
-      routedTo: `${preferredProvider === "google" ? "Google AI Studio" : preferredProvider} (${modelName})`,
+      routedTo: `Google AI Studio (${modelName})${fallbackNote}`,
       usesLlm: true,
       modelUsed: modelName,
       responseText: response.text || "",
@@ -763,7 +1277,144 @@ Principios obligatorios:
   }
 });
 
-// Autonomous Engineering Loop Assistant (Understand -> Plan -> Implement patch proposal)
+// Multi-File AI Engineering Agent (Cursor/Claude-Code parity + Diff preview + Security scan)
+app.post("/api/workbench/agent", async (req, res) => {
+  const {
+    goal = "",
+    files = [],
+    activeFile = "",
+    lastError = "",
+    domain = "MORPH",
+  } = req.body as {
+    goal?: string;
+    files?: Array<{ name: string; content: string }>;
+    activeFile?: string;
+    lastError?: string;
+    domain?: string;
+  };
+
+  if (!goal.trim()) {
+    return res.status(400).json({ error: "Describe el cambio, corrección o experimento a realizar." });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      error: "Falta configurar GEMINI_API_KEY en Settings > Secrets para usar el Agente de Código.",
+    });
+  }
+
+  const fileList = Array.isArray(files) ? files : [];
+  const existingMap = new Map<string, string>(fileList.map((f) => [f.name, f.content || ""]));
+  const workspaceSummary =
+    fileList.length > 0
+      ? fileList
+          .slice(0, 15)
+          .map((f) => `--- Archivo: ${f.name} ---\n${(f.content || "").slice(0, 3500)}`)
+          .join("\n\n")
+      : "(Workspace vacío actualmente; puedes crear archivos nuevos)";
+
+  try {
+    const response = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: `Dominio: ${domain}
+Archivo activo en el editor: ${activeFile || "Ninguno"}
+Objetivo solicitado: ${goal}
+Último error en terminal (si existe): ${lastError || "Ninguno"}
+
+Archivos actuales del workspace (${fileList.length}):
+${workspaceSummary}`,
+      config: {
+        systemInstruction: `Eres el agente de ingeniería multi-archivo de NEXUS.
+Analiza todo el proyecto y propone parches estructurados sobre uno o más archivos, además de un comando de verificación sugerido y opcionalmente un snippet de Python para Notebook.
+Reglas obligatorias:
+1. Usa rutas limpias relativas (ej. "src/app.ts", "main.py", "test_main.py").
+2. Para action "create" o "modify", entrega el contenido COMPLETO del archivo en "content" (sin marcadores //... omitido).
+3. NUNCA incluyas secretos literales, eval(), exec(), os.system() ni shell=True.
+4. NUNCA elimines pruebas o aserciones existentes para forzar un aprobado.
+5. Devuelve únicamente JSON válido.`,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            understanding: { type: Type.STRING },
+            planSteps: { type: Type.ARRAY, items: { type: Type.STRING } },
+            acceptanceCriteria: { type: Type.ARRAY, items: { type: Type.STRING } },
+            suggestedCommand: { type: Type.STRING },
+            notebookSnippet: { type: Type.STRING },
+            edits: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  filename: { type: Type.STRING },
+                  action: { type: Type.STRING },
+                  content: { type: Type.STRING },
+                  rationale: { type: Type.STRING },
+                },
+                required: ["filename", "action", "content", "rationale"],
+              },
+            },
+          },
+          required: ["understanding", "planSteps", "acceptanceCriteria", "suggestedCommand", "edits"],
+        },
+      },
+    });
+
+    const parsed = JSON.parse((response.text || "{}").replace(/```json|```/g, "").trim());
+    const rawEdits = Array.isArray(parsed.edits) ? parsed.edits : [];
+
+    const processedEdits = rawEdits
+      .map((edit: any) => {
+        const filename = String(edit.filename || "").trim().replace(/^\/+/, "");
+        if (!resolveSafeWorkspacePath(filename)) return null;
+        const actionRaw = String(edit.action || "modify").toLowerCase();
+        const action: "create" | "modify" | "delete" =
+          actionRaw === "delete"
+            ? "delete"
+            : existingMap.has(filename)
+            ? "modify"
+            : "create";
+        const newContent = action === "delete" ? "" : String(edit.content ?? "");
+        const prevContent = existingMap.get(filename) ?? "";
+        const diff = computeLineDiff(prevContent, newContent);
+        const policy = checkCommandPolicy(newContent);
+        const securityWarnings = scanCodeSecurity([{ name: filename, content: newContent }]);
+        const prevAssertions = countTestAssertions(prevContent);
+        const nextAssertions = countTestAssertions(newContent);
+
+        return {
+          filename,
+          action,
+          content: newContent,
+          rationale: String(edit.rationale || ""),
+          diff,
+          policyAllowed: policy.allowed,
+          securityWarnings,
+          assertionsDelta: nextAssertions - prevAssertions,
+        };
+      })
+      .filter(Boolean);
+
+    res.json({
+      understanding: String(parsed.understanding || ""),
+      planSteps: Array.isArray(parsed.planSteps) ? parsed.planSteps : [],
+      acceptanceCriteria: Array.isArray(parsed.acceptanceCriteria) ? parsed.acceptanceCriteria : [],
+      suggestedCommand: String(parsed.suggestedCommand || "ls"),
+      notebookSnippet: String(parsed.notebookSnippet || ""),
+      edits: processedEdits,
+      modelUsed: "gemini-4-hydrogen",
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error("Workbench agent error:", err);
+    res.status(err.status || 500).json({
+      error: err.message || "Error generando propuesta multi-archivo.",
+    });
+  }
+});
+
+// Backwards-compatible notebook proposal route (workspace-agnostic)
 app.post("/api/llm/loop-propose", async (req, res) => {
   const { goal = "", currentCode = "", lastError = "", domain = "MORPH" } = req.body as {
     goal?: string;
@@ -775,7 +1426,7 @@ app.post("/api/llm/loop-propose", async (req, res) => {
   const ai = getGeminiClient();
   if (!ai) {
     return res.status(503).json({
-      error: "Falta configurar GEMINI_API_KEY en Settings > Secrets para ejecutar la etapa de planificación e implementación asistida por IA.",
+      error: "Falta configurar GEMINI_API_KEY en Settings > Secrets para ejecutar la planificación asistida por IA.",
     });
   }
 
@@ -785,7 +1436,7 @@ app.post("/api/llm/loop-propose", async (req, res) => {
       contents: `Dominio del proyecto: ${domain}
 Objetivo de ingeniería: ${goal}
 Último error observado (si existe): ${lastError || "Ninguno"}
-Código actual en morph_mwis.py:
+Código actual del archivo activo:
 ${currentCode.slice(0, 5000)}`,
       config: {
         systemInstruction: `Eres el planificador del bucle autónomo controlado de NEXUS.
@@ -793,7 +1444,7 @@ Devuelve JSON estricto con:
 - understanding: resumen técnico breve de lo que requiere el objetivo.
 - planSteps: lista de 3 pasos concretos de ingeniería.
 - acceptanceCriteria: lista de 2 criterios verificables (el agente nunca puede relajarlos).
-- notebookSnippet: un bloque corto de Python reproducible (compatible con morph_mwis.py) para probar la mejora.`,
+- notebookSnippet: un bloque corto de Python reproducible para probar el objetivo o analizar los datos.`,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
@@ -818,9 +1469,39 @@ Devuelve JSON estricto con:
   }
 });
 
-// Formal Verification Ladder (V1 - V7) Real Server Checks
-app.post("/api/verify/run", async (req, res) => {
-  const { seed = 42, domain = "MORPH" } = req.body as { seed?: number; domain?: string };
+async function runVerificationLadder(
+  rootDir: string,
+  options: {
+    seed?: number;
+    domain?: string;
+    files?: Array<{ name: string; content: string }>;
+  }
+) {
+  const { seed = 42, domain = "MORPH", files } = options;
+  const sandboxEnv = buildSandboxEnv(rootDir);
+
+  if (Array.isArray(files) && files.length > 0) {
+    for (const f of files) {
+      const safePath = resolveSafePathInRoot(rootDir, f.name);
+      if (!safePath || typeof f.content !== "string") continue;
+      fs.mkdirSync(path.dirname(safePath), { recursive: true });
+      fs.writeFileSync(safePath, f.content, "utf-8");
+    }
+  }
+
+  const activeNames =
+    Array.isArray(files) && files.length > 0
+      ? files.map((f) => f.name).filter((n) => Boolean(resolveSafePathInRoot(rootDir, n)))
+      : walkWorkspaceFiles(rootDir, rootDir);
+
+  const activeFiles: Array<{ name: string; content: string }> = activeNames
+    .map((name) => {
+      const p = resolveSafePathInRoot(rootDir, name);
+      if (!p || !fs.existsSync(p)) return null;
+      return { name, content: fs.readFileSync(p, "utf-8") };
+    })
+    .filter((x): x is { name: string; content: string } => x !== null);
+
   const results: Array<{
     level: string;
     name: string;
@@ -832,309 +1513,518 @@ app.post("/api/verify/run", async (req, res) => {
     durationMs: number;
   }> = [];
 
-  // V1: Lint & Static Analysis (py_compile + AST safety scan)
+  if (activeFiles.length === 0) {
+    const emptyLevels = [
+      ["V1", "Lint, sintaxis y seguridad", "Escaneo multi-lenguaje + seguridad"],
+      ["V2", "Verificación de tipos", "Inspección de tipos Python / TS / C++"],
+      ["V3", "Pruebas unitarias", "Suite de pruebas del proyecto"],
+      ["V4", "Estrés multi-entrada", "Ejecución con semillas perturbadas"],
+      ["V5", "Integridad de dependencias", "Resolución de imports y compilación"],
+      ["V6", "Control anti-trampa y política", "Aserciones reales y compuerta segura"],
+      ["V7", "Reproducibilidad", "Doble corrida determinista"],
+    ];
+    for (const [level, name, mechanism] of emptyLevels) {
+      results.push({
+        level,
+        name,
+        mechanism,
+        demonstrates: "Requiere archivos activos en el workspace.",
+        status: "skipped",
+        toolUsed: "NEXUS Verifier",
+        details: "Workspace vacío: crea, sube o genera archivos para ejecutar la verificación real.",
+        durationMs: 0,
+      });
+    }
+    return {
+      domain,
+      seed: Number(seed) || 42,
+      allPassed: false,
+      highestLevel: "V1",
+      verificationDigest: sha256Hex("empty-workspace"),
+      results,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  const pyFiles = activeFiles.filter((f) => f.name.endsWith(".py"));
+  const jsFiles = activeFiles.filter((f) => f.name.endsWith(".js") || f.name.endsWith(".mjs") || f.name.endsWith(".cjs"));
+  const tsFiles = activeFiles.filter((f) => f.name.endsWith(".ts") || f.name.endsWith(".tsx"));
+  const cFiles = activeFiles.filter((f) => f.name.endsWith(".c"));
+  const cppFiles = activeFiles.filter((f) => f.name.endsWith(".cpp") || f.name.endsWith(".cc"));
+  const jsonFiles = activeFiles.filter((f) => f.name.endsWith(".json"));
+  const testFiles = activeFiles.filter((f) => {
+    const base = path.basename(f.name).toLowerCase();
+    return (
+      base.startsWith("test_") ||
+      base.includes(".test.") ||
+      base.includes("_test.") ||
+      base.startsWith("tests_")
+    );
+  });
+  const nonTestRunnable = activeFiles.filter(
+    (f) =>
+      !testFiles.some((t) => t.name === f.name) &&
+      (f.name.endsWith(".py") ||
+        f.name.endsWith(".mjs") ||
+        f.name.endsWith(".js") ||
+        f.name.endsWith(".ts") ||
+        f.name.endsWith(".c") ||
+        f.name.endsWith(".cpp"))
+  );
+
+  // V1: Syntax & Static Security Scan
   const v1Start = Date.now();
   try {
-    await execFileAsync("python3", ["-m", "py_compile", "morph_mwis.py", "test_morph_mwis.py"], {
-      cwd: WORKSPACE_ROOT,
-      timeout: 4000,
-      env: SANDBOX_ENV,
-    });
-    const src = fs.readFileSync(path.resolve(WORKSPACE_ROOT, "morph_mwis.py"), "utf-8");
-    const hasUnsafeEval = /\b(eval|exec|os\.system)\s*\(/.test(src);
-    results.push({
-      level: "V1",
-      name: "Lint y análisis estático",
-      mechanism: "py_compile + escaneo AST",
-      demonstrates: "Sintaxis válida y ausencia de primitivas inseguras sin ejecutar.",
-      status: hasUnsafeEval ? "failed" : "passed",
-      toolUsed: "Python AST / py_compile",
-      details: hasUnsafeEval
-        ? "Detectada llamada restringida (eval/exec/os.system)."
-        : "Compilación de bytecode limpia; 0 llamadas prohibidas detectadas.",
-      durationMs: Date.now() - v1Start,
-    });
+    const syntaxErrors: string[] = [];
+    if (pyFiles.length > 0) {
+      await execFileAsync("python3", ["-m", "py_compile", ...pyFiles.map((f) => f.name)], {
+        cwd: rootDir,
+        timeout: 5000,
+        env: sandboxEnv,
+      });
+    }
+    for (const jf of jsFiles) {
+      await execFileAsync("node", ["--check", jf.name], {
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
+      });
+    }
+    for (const cf of cFiles) {
+      await execFileAsync("gcc", ["-fsyntax-only", "-std=c11", cf.name], {
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
+      });
+    }
+    for (const cpf of cppFiles) {
+      await execFileAsync("g++", ["-fsyntax-only", "-std=c++17", cpf.name], {
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
+      });
+    }
+    for (const jnf of jsonFiles) {
+      try {
+        JSON.parse(jnf.content);
+      } catch (e: any) {
+        syntaxErrors.push(`${jnf.name}: JSON inválido (${e.message})`);
+      }
+    }
+
+    const secFindings = scanCodeSecurity(activeFiles);
+    const highSec = secFindings.filter((s) => s.severity === "high");
+    if (syntaxErrors.length > 0 || highSec.length > 0) {
+      results.push({
+        level: "V1",
+        name: "Lint, sintaxis y seguridad",
+        mechanism: "Compiladores por lenguaje + escaneo de secretos/sinks",
+        demonstrates: "Sintaxis válida y código libre de secretos incrustados o ejecución insegura.",
+        status: "failed",
+        toolUsed: "Multi-Lang Syntax + Security Scan",
+        details: [...syntaxErrors, ...highSec.map((h) => `${h.file}:${h.line} ${h.message}`)].join(" · "),
+        durationMs: Date.now() - v1Start,
+      });
+    } else {
+      results.push({
+        level: "V1",
+        name: "Lint, sintaxis y seguridad",
+        mechanism: "Compiladores por lenguaje + escaneo de secretos/sinks",
+        demonstrates: "Sintaxis válida y ausencia de primitivas inseguras o claves expuestas.",
+        status: "passed",
+        toolUsed: "Multi-Lang Syntax + Security Scan",
+        details: `${activeFiles.length} archivo(s) verificados · 0 errores de sintaxis · ${secFindings.length} advertencia(s) medias.`,
+        durationMs: Date.now() - v1Start,
+      });
+    }
   } catch (err: any) {
     results.push({
       level: "V1",
-      name: "Lint y análisis estático",
-      mechanism: "py_compile + escaneo AST",
-      demonstrates: "Problemas detectables sin ejecutar.",
+      name: "Lint, sintaxis y seguridad",
+      mechanism: "Compiladores por lenguaje + escaneo de secretos/sinks",
+      demonstrates: "Sintaxis válida sin ejecutar.",
       status: "failed",
-      toolUsed: "Python AST / py_compile",
-      details: err.stderr || err.message,
+      toolUsed: "Multi-Lang Syntax + Security Scan",
+      details: (err.stderr || err.message || "Error de sintaxis").toString().trim(),
       durationMs: Date.now() - v1Start,
     });
   }
 
-  // V2: Type checking (Python annotation coverage + C++ g++ -fsyntax-only)
+  // V2: Type checking
   const v2Start = Date.now();
   try {
-    await execFileAsync("g++", ["-fsyntax-only", "-std=c++17", "morph_v16.cpp"], {
-      cwd: WORKSPACE_ROOT,
-      timeout: 4000,
-      env: SANDBOX_ENV,
-    });
-    const pySrc = fs.readFileSync(path.resolve(WORKSPACE_ROOT, "morph_mwis.py"), "utf-8");
-    const hasAnnotations = pySrc.includes("->") && pySrc.includes(":");
+    const typeNotes: string[] = [];
+    if (tsFiles.length > 0) {
+      const tscBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsc");
+      const runnerCmd = fs.existsSync(tscBin) ? tscBin : "tsc";
+      await execFileAsync(
+        runnerCmd,
+        ["--noEmit", "--target", "ES2022", "--module", "ESNext", "--moduleResolution", "bundler", "--skipLibCheck", ...tsFiles.map((f) => f.name)],
+        { cwd: rootDir, timeout: 10000, env: sandboxEnv }
+      );
+      typeNotes.push(`TypeScript tsc --noEmit OK (${tsFiles.length})`);
+    }
+    for (const cf of cFiles) {
+      await execFileAsync("gcc", ["-Wall", "-Wextra", "-fsyntax-only", "-std=c11", cf.name], {
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
+      });
+      typeNotes.push(`GCC C11 estricto OK (${cf.name})`);
+    }
+    for (const cpf of cppFiles) {
+      await execFileAsync("g++", ["-Wall", "-Wextra", "-fsyntax-only", "-std=c++17", cpf.name], {
+        cwd: rootDir,
+        timeout: 4000,
+        env: sandboxEnv,
+      });
+      typeNotes.push(`G++17 estricto OK (${cpf.name})`);
+    }
+    if (pyFiles.length > 0) {
+      const typedCount = pyFiles.filter((f) => /def\s+\w+\([^)]*\)\s*->/.test(f.content) || /:\s*(int|float|str|bool|List|Dict|Optional|Any)/.test(f.content)).length;
+      typeNotes.push(`Python: ${typedCount}/${pyFiles.length} módulo(s) con anotaciones de tipo`);
+    }
+    if (typeNotes.length === 0 && jsFiles.length > 0) {
+      typeNotes.push(`JavaScript ESM validado (${jsFiles.length} archivo(s))`);
+    }
+
     results.push({
       level: "V2",
       name: "Type checking",
-      mechanism: "Firmas tipadas Python + g++ -fsyntax-only",
-      demonstrates: "Compatibilidad de tipos en interfaces Python y C++.",
-      status: hasAnnotations ? "passed" : "failed",
-      toolUsed: "Type Inspector + GCC 17",
-      details: "Firmas de funciones tipadas verificadas y kernel morph_v16.cpp sin errores de tipo.",
+      mechanism: "tsc --noEmit / GCC -Wall -Wextra / Firmas Python",
+      demonstrates: "Compatibilidad de tipos e interfaces en los archivos activos.",
+      status: typeNotes.length > 0 ? "passed" : "skipped",
+      toolUsed: tsFiles.length > 0 ? "TypeScript tsc" : cppFiles.length > 0 || cFiles.length > 0 ? "GCC Strict" : "Type Inspector",
+      details: typeNotes.length > 0 ? typeNotes.join(" · ") : "Sin archivos tipados en el workspace.",
       durationMs: Date.now() - v2Start,
     });
   } catch (err: any) {
     results.push({
       level: "V2",
       name: "Type checking",
-      mechanism: "Firmas tipadas Python + g++ -fsyntax-only",
+      mechanism: "tsc --noEmit / GCC -Wall -Wextra / Firmas Python",
       demonstrates: "Compatibilidad de tipos.",
       status: "failed",
-      toolUsed: "Type Inspector + GCC 17",
-      details: err.stderr || err.message,
+      toolUsed: "Type Checker",
+      details: (err.stdout || err.stderr || err.message || "Error de tipos").toString().trim(),
       durationMs: Date.now() - v2Start,
     });
   }
 
-  // V3: Unit tests (real python3 -m unittest)
+  // V3: Unit Tests
   const v3Start = Date.now();
-  try {
-    const { stderr } = await execFileAsync(
-      "python3",
-      ["-m", "unittest", "test_morph_mwis.py", "-v"],
-      { cwd: WORKSPACE_ROOT, timeout: 5000, env: SANDBOX_ENV }
-    );
+  if (testFiles.length === 0) {
     results.push({
       level: "V3",
       name: "Unit tests",
-      mechanism: "python3 -m unittest",
-      demonstrates: "Comportamiento esperado en casos definidos.",
-      status: "passed",
-      toolUsed: "Python unittest",
-      details: stderr.trim().split("\n").slice(-2).join(" · "),
-      durationMs: Date.now() - v3Start,
+      mechanism: "Descubrimiento automático de suites (Python / Node / tsx / C / C++)",
+      demonstrates: "Comportamiento verificado frente a aserciones definidas.",
+      status: "skipped",
+      toolUsed: "Auto Test Runner",
+      details: "No hay archivos de prueba (test_*.py, *.test.ts, *.test.mjs, test_*.c/cpp) en el workspace.",
+      durationMs: 0,
     });
-  } catch (err: any) {
-    results.push({
-      level: "V3",
-      name: "Unit tests",
-      mechanism: "python3 -m unittest",
-      demonstrates: "Comportamiento esperado en casos definidos.",
-      status: "failed",
-      toolUsed: "Python unittest",
-      details: (err.stderr || err.message || "").toString().trim(),
-      durationMs: Date.now() - v3Start,
-    });
+  } else {
+    try {
+      const summaries: string[] = [];
+      for (const tf of testFiles) {
+        if (tf.name.endsWith(".py")) {
+          const usesUnittest = tf.content.includes("unittest");
+          const args = usesUnittest ? ["-m", "unittest", tf.name, "-v"] : [tf.name];
+          const out = await execFileAsync("python3", args, {
+            cwd: rootDir,
+            timeout: 6000,
+            env: { ...sandboxEnv, NEXUS_SEED: String(seed) },
+          });
+          summaries.push(`${tf.name}: ${(out.stderr || out.stdout || "OK").trim().split("\n").slice(-1)[0]}`);
+        } else if (tf.name.endsWith(".mjs") || tf.name.endsWith(".js")) {
+          const out = await execFileAsync("node", [tf.name], {
+            cwd: rootDir,
+            timeout: 6000,
+            env: { ...sandboxEnv, NEXUS_SEED: String(seed) },
+          });
+          summaries.push(`${tf.name}: ${(out.stdout || "OK").trim().split("\n").slice(-1)[0]}`);
+        } else if (tf.name.endsWith(".ts")) {
+          const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
+          const runnerCmd = fs.existsSync(tsxBin) ? tsxBin : "tsx";
+          const out = await execFileAsync(runnerCmd, [tf.name], {
+            cwd: rootDir,
+            timeout: 8000,
+            env: { ...sandboxEnv, NEXUS_SEED: String(seed) },
+          });
+          summaries.push(`${tf.name}: ${(out.stdout || "OK").trim().split("\n").slice(-1)[0]}`);
+        } else if (tf.name.endsWith(".c") || tf.name.endsWith(".cpp")) {
+          const comp = tf.name.endsWith(".c") ? "gcc" : "g++";
+          const std = tf.name.endsWith(".c") ? "-std=c11" : "-std=c++17";
+          const outBin = path.resolve(rootDir, "_v3_test_bin");
+          await execFileAsync(comp, ["-O2", std, tf.name, "-o", outBin], { cwd: rootDir, timeout: 6000, env: sandboxEnv });
+          const out = await execFileAsync(outBin, [], { cwd: rootDir, timeout: 4000, env: sandboxEnv });
+          summaries.push(`${tf.name}: ${(out.stdout || "OK").trim().split("\n").slice(-1)[0]}`);
+        }
+      }
+      results.push({
+        level: "V3",
+        name: "Unit tests",
+        mechanism: "Ejecución real multi-lenguaje",
+        demonstrates: "Comportamiento esperado en casos definidos.",
+        status: "passed",
+        toolUsed: "Multi-Lang Test Runner",
+        details: summaries.join(" · "),
+        durationMs: Date.now() - v3Start,
+      });
+    } catch (err: any) {
+      results.push({
+        level: "V3",
+        name: "Unit tests",
+        mechanism: "Ejecución real multi-lenguaje",
+        demonstrates: "Comportamiento esperado en casos definidos.",
+        status: "failed",
+        toolUsed: "Multi-Lang Test Runner",
+        details: (err.stderr || err.stdout || err.message || "Fallo en pruebas").toString().trim(),
+        durationMs: Date.now() - v3Start,
+      });
+    }
   }
 
-  // V4: Property-based testing (50 randomized graph invariants)
+  const primaryRunnable = nonTestRunnable[0] || testFiles[0] || null;
+  const runTargetOnce = async (targetName: string, runSeed: number): Promise<string> => {
+    if (targetName.endsWith(".py")) {
+      const r = await execFileAsync("python3", [targetName], {
+        cwd: rootDir,
+        timeout: 5000,
+        env: { ...sandboxEnv, NEXUS_SEED: String(runSeed) },
+      });
+      return r.stdout;
+    }
+    if (targetName.endsWith(".mjs") || targetName.endsWith(".js")) {
+      const r = await execFileAsync("node", [targetName], {
+        cwd: rootDir,
+        timeout: 5000,
+        env: { ...sandboxEnv, NEXUS_SEED: String(runSeed) },
+      });
+      return r.stdout;
+    }
+    if (targetName.endsWith(".ts")) {
+      const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
+      const runnerCmd = fs.existsSync(tsxBin) ? tsxBin : "tsx";
+      const r = await execFileAsync(runnerCmd, [targetName], {
+        cwd: rootDir,
+        timeout: 8000,
+        env: { ...sandboxEnv, NEXUS_SEED: String(runSeed) },
+      });
+      return r.stdout;
+    }
+    if (targetName.endsWith(".c") || targetName.endsWith(".cpp")) {
+      const comp = targetName.endsWith(".c") ? "gcc" : "g++";
+      const std = targetName.endsWith(".c") ? "-std=c11" : "-std=c++17";
+      const binOut = path.resolve(rootDir, "_v_run_bin");
+      await execFileAsync(comp, ["-O2", std, targetName, "-o", binOut], { cwd: rootDir, timeout: 6000, env: sandboxEnv });
+      const r = await execFileAsync(binOut, [], { cwd: rootDir, timeout: 4000, env: { ...sandboxEnv, NEXUS_SEED: String(runSeed) } });
+      return r.stdout;
+    }
+    return "";
+  };
+
+  // V4: Multi-Seed Stress Check
   const v4Start = Date.now();
-  try {
-    const propScript = `import random
-from morph_mwis import mwis_exact, mwis_greedy
-rng = random.Random(${Number(seed) || 42})
-for trial in range(50):
-    n = rng.randint(4, 11)
-    p = rng.uniform(0.15, 0.75)
-    w = [round(rng.uniform(0.5, 25.0), 3) for _ in range(n)]
-    adj = {i: set() for i in range(n)}
-    for i in range(n):
-        for j in range(i+1, n):
-            if rng.random() < p:
-                adj[i].add(j); adj[j].add(i)
-    ew, es = mwis_exact(w, adj)
-    gw, gs = mwis_greedy(w, adj)
-    assert all(not (adj[u] & set(es)) for u in es), "Exact violated independence"
-    assert all(not (adj[u] & set(gs)) for u in gs), "Greedy violated independence"
-    assert ew + 1e-9 >= gw, f"Exact {ew} < Greedy {gw}"
-print("50/50 propiedades aleatorias satisfechas")`;
-    const propPath = path.resolve(WORKSPACE_ROOT, "_v4_prop.py");
-    fs.writeFileSync(propPath, propScript, "utf-8");
-    const { stdout } = await execFileAsync("python3", [propPath], {
-      cwd: WORKSPACE_ROOT,
-      timeout: 5000,
-      env: SANDBOX_ENV,
-    });
+  if (!primaryRunnable) {
     results.push({
       level: "V4",
-      name: "Property-based testing",
-      mechanism: "Generación aleatoria tipo Hypothesis (50 grafos)",
-      demonstrates: "Invariantes de conjunto independiente y optimalidad sobre múltiples entradas.",
-      status: "passed",
-      toolUsed: "Hypothesis-style Generator",
-      details: stdout.trim(),
-      durationMs: Date.now() - v4Start,
+      name: "Estrés multi-semilla",
+      mechanism: "Ejecución bajo semillas perturbadas",
+      demonstrates: "Estabilidad ante variación de semilla.",
+      status: "skipped",
+      toolUsed: "Seed Perturbation Probe",
+      details: "No hay punto de entrada ejecutable para probar estabilidad multi-semilla.",
+      durationMs: 0,
     });
-  } catch (err: any) {
-    results.push({
-      level: "V4",
-      name: "Property-based testing",
-      mechanism: "Generación aleatoria tipo Hypothesis",
-      demonstrates: "Propiedades sobre múltiples entradas.",
-      status: "failed",
-      toolUsed: "Hypothesis-style Generator",
-      details: (err.stderr || err.message || "").toString().trim(),
-      durationMs: Date.now() - v4Start,
-    });
+  } else {
+    try {
+      const baseSeed = Number(seed) || 42;
+      await runTargetOnce(primaryRunnable.name, baseSeed);
+      await runTargetOnce(primaryRunnable.name, baseSeed + 17);
+      results.push({
+        level: "V4",
+        name: "Estrés multi-semilla",
+        mechanism: `Ejecución real con NEXUS_SEED=${baseSeed} y ${baseSeed + 17}`,
+        demonstrates: "Ejecución estable sin excepciones bajo distinta parametrización.",
+        status: "passed",
+        toolUsed: "Multi-Seed Stress Runner",
+        details: `${primaryRunnable.name} completó corridas con seed=${baseSeed} y seed=${baseSeed + 17} sin errores.`,
+        durationMs: Date.now() - v4Start,
+      });
+    } catch (err: any) {
+      results.push({
+        level: "V4",
+        name: "Estrés multi-semilla",
+        mechanism: "Ejecución bajo semillas perturbadas",
+        demonstrates: "Estabilidad ante variación de semilla.",
+        status: "failed",
+        toolUsed: "Multi-Seed Stress Runner",
+        details: (err.stderr || err.message || "Error bajo perturbación").toString().trim(),
+        durationMs: Date.now() - v4Start,
+      });
+    }
   }
 
-  // V5: Differential testing (C++ reference + Python)
+  // V5: Cross-File Dependency & Build Integrity
   const v5Start = Date.now();
   try {
-    const outBin = path.resolve(WORKSPACE_ROOT, "_v5_cpp_bin");
-    await execFileAsync("g++", ["-O2", "-std=c++17", "morph_v16.cpp", "-o", outBin], {
-      cwd: WORKSPACE_ROOT,
-      timeout: 5000,
-      env: SANDBOX_ENV,
-    });
-    const { stdout: cppOut } = await execFileAsync(outBin, [], {
-      cwd: WORKSPACE_ROOT,
-      timeout: 3000,
-      env: SANDBOX_ENV,
-    });
+    const missingRefs: string[] = [];
+    const nameSet = new Set(activeFiles.map((f) => f.name));
+    for (const f of activeFiles) {
+      const jsImports = f.content.matchAll(/from\s+["'](\.[^"']+)["']/g);
+      for (const m of jsImports) {
+        const rel = m[1];
+        const dir = path.posix.dirname(f.name);
+        const joined = path.posix.normalize(dir === "." ? rel : `${dir}/${rel}`);
+        const candidates = [joined, `${joined}.ts`, `${joined}.tsx`, `${joined}.js`, `${joined}.mjs`, `${joined}/index.ts`];
+        if (!candidates.some((c) => nameSet.has(c))) {
+          missingRefs.push(`${f.name} -> ${rel}`);
+        }
+      }
+      const cIncludes = f.content.matchAll(/#include\s+"([^"]+)"/g);
+      for (const m of cIncludes) {
+        if (!nameSet.has(m[1])) missingRefs.push(`${f.name} -> #include "${m[1]}"`);
+      }
+    }
     results.push({
       level: "V5",
-      name: "Differential testing",
-      mechanism: "Comparación contra referencia C++ (morph_v16.cpp)",
-      demonstrates: "Coincidencia estructural y numérica entre implementaciones.",
-      status: "passed",
-      toolUsed: "Differential Harness (Py vs C++)",
-      details: cppOut.trim(),
+      name: "Integridad de dependencias",
+      mechanism: "Resolución de imports locales y estructura de proyecto",
+      demonstrates: "Todos los módulos referenciados localmente existen en el workspace.",
+      status: missingRefs.length === 0 ? "passed" : "failed",
+      toolUsed: "Dependency Graph Verifier",
+      details:
+        missingRefs.length === 0
+          ? `${activeFiles.length} archivo(s) verificados · 0 dependencias locales rotas.`
+          : `Referencias locales faltantes: ${missingRefs.join(", ")}`,
       durationMs: Date.now() - v5Start,
     });
   } catch (err: any) {
     results.push({
       level: "V5",
-      name: "Differential testing",
-      mechanism: "Comparación contra referencia C++",
-      demonstrates: "Coincidencia con implementaciones de referencia.",
+      name: "Integridad de dependencias",
+      mechanism: "Resolución de imports locales",
+      demonstrates: "Integridad de módulos.",
       status: "failed",
-      toolUsed: "Differential Harness",
-      details: (err.stderr || err.message || "").toString().trim(),
+      toolUsed: "Dependency Graph Verifier",
+      details: err.message || "Error analizando dependencias.",
       durationMs: Date.now() - v5Start,
     });
   }
 
-  // V6: Formal verification (Exhaustive bounded check over all 2^6 subgraphs / Z3-model constraints)
+  // V6: Anti-Tamper, Assertions & Policy Compliance
   const v6Start = Date.now();
-  try {
-    const formalScript = `from morph_mwis import mwis_exact
-# Exhaustive verification on C5 cycle graph against brute-force 2^n subsets
-w = [10.0, 9.0, 8.0, 7.0, 6.0]
-adj = {0: {1,4}, 1: {0,2}, 2: {1,3}, 3: {2,4}, 4: {3,0}}
-ew, es = mwis_exact(w, adj)
-brute_best = 0.0
-for mask in range(1 << 5):
-    nodes = [i for i in range(5) if (mask >> i) & 1]
-    if all(not (adj[u] & set(nodes)) for u in nodes):
-        brute_best = max(brute_best, sum(w[u] for u in nodes))
-assert abs(ew - brute_best) < 1e-9, f"Formal mismatch: {ew} vs {brute_best}"
-print(f"Prueba acotada exhaustiva (2^5 estados C5) verificada: óptimo={ew}")`;
-    const formalPath = path.resolve(WORKSPACE_ROOT, "_v6_formal.py");
-    fs.writeFileSync(formalPath, formalScript, "utf-8");
-    const { stdout } = await execFileAsync("python3", [formalPath], {
-      cwd: WORKSPACE_ROOT,
-      timeout: 4000,
-      env: SANDBOX_ENV,
-    });
-    results.push({
-      level: "V6",
-      name: "Formal verification",
-      mechanism: "Comprobación acotada exhaustiva (perfil Z3 / CBMC / Lean 4)",
-      demonstrates: `Propiedades demostradas bajo hipótesis explícitas para dominio ${domain}.`,
-      status: "passed",
-      toolUsed: "Bounded Exhaustive Checker (Z3-compatible)",
-      details: stdout.trim(),
-      durationMs: Date.now() - v6Start,
-    });
-  } catch (err: any) {
-    results.push({
-      level: "V6",
-      name: "Formal verification",
-      mechanism: "Comprobación acotada exhaustiva",
-      demonstrates: "Propiedades demostradas bajo hipótesis explícitas.",
-      status: "failed",
-      toolUsed: "Bounded Exhaustive Checker",
-      details: (err.stderr || err.message || "").toString().trim(),
-      durationMs: Date.now() - v6Start,
-    });
+  const policyViolations: string[] = [];
+  for (const f of activeFiles) {
+    const p = checkCommandPolicy(f.content);
+    if (!p.allowed) policyViolations.push(`${f.name}: ${p.rulesViolated.join(", ")}`);
   }
+  const emptyTests = testFiles.filter((tf) => countTestAssertions(tf.content) === 0).map((tf) => tf.name);
+  const v6Failed = policyViolations.length > 0 || emptyTests.length > 0;
+  results.push({
+    level: "V6",
+    name: "Control anti-trampa y política",
+    mechanism: "Verificación de aserciones reales + compuerta de autonomía",
+    demonstrates: `Reglas de seguridad y aserciones efectivas verificadas para dominio ${domain}.`,
+    status: v6Failed ? "failed" : "passed",
+    toolUsed: "Anti-Tamper & Assertion Guard",
+    details: v6Failed
+      ? [
+          ...policyViolations,
+          ...(emptyTests.length > 0 ? [`Suites sin aserciones reales: ${emptyTests.join(", ")}`] : []),
+        ].join(" · ")
+      : `0 violaciones de política · ${testFiles.reduce((acc, tf) => acc + countTestAssertions(tf.content), 0)} aserciones verificables activas.`,
+    durationMs: Date.now() - v6Start,
+  });
 
-  // V7: Reproducibility (two independent runs with identical seed)
+  // V7: Reproducibility
   const v7Start = Date.now();
-  try {
-    const reproScript = `import json, random
-from morph_mwis import mwis_exact
-rng = random.Random(${Number(seed) || 42})
-w = [round(rng.uniform(1, 10), 4) for _ in range(12)]
-adj = {i: set() for i in range(12)}
-for i in range(12):
-    for j in range(i+1, 12):
-        if rng.random() < 0.35:
-            adj[i].add(j); adj[j].add(i)
-print(json.dumps(mwis_exact(w, adj)))`;
-    const reproPath = path.resolve(WORKSPACE_ROOT, "_v7_repro.py");
-    fs.writeFileSync(reproPath, reproScript, "utf-8");
-    const run1 = await execFileAsync("python3", [reproPath], { cwd: WORKSPACE_ROOT, timeout: 4000, env: SANDBOX_ENV });
-    const run2 = await execFileAsync("python3", [reproPath], { cwd: WORKSPACE_ROOT, timeout: 4000, env: SANDBOX_ENV });
-    const h1 = sha256Hex(run1.stdout.trim());
-    const h2 = sha256Hex(run2.stdout.trim());
-    const identical = h1 === h2;
-    results.push({
-      level: "V7",
-      name: "Reproducibility",
-      mechanism: `Doble corrida determinista con seed=${Number(seed) || 42}`,
-      demonstrates: "Posibilidad exacta de repetir los resultados.",
-      status: identical ? "passed" : "failed",
-      toolUsed: "Seed Replay Hash Check",
-      details: identical
-        ? `Salidas idénticas en ambas corridas (${h1.slice(0, 22)}...)`
-        : "Divergencia no determinista detectada entre corridas.",
-      durationMs: Date.now() - v7Start,
-    });
-  } catch (err: any) {
+  if (!primaryRunnable) {
     results.push({
       level: "V7",
       name: "Reproducibility",
       mechanism: "Doble corrida determinista",
-      demonstrates: "Posibilidad de repetir los resultados.",
-      status: "failed",
+      demonstrates: "Posibilidad exacta de repetir resultados.",
+      status: "skipped",
       toolUsed: "Seed Replay Hash Check",
-      details: (err.stderr || err.message || "").toString().trim(),
-      durationMs: Date.now() - v7Start,
+      details: "No hay archivo ejecutable en el workspace para comparar hashes entre corridas.",
+      durationMs: 0,
     });
+  } else {
+    try {
+      const baseSeed = Number(seed) || 42;
+      const out1 = await runTargetOnce(primaryRunnable.name, baseSeed);
+      const out2 = await runTargetOnce(primaryRunnable.name, baseSeed);
+      const h1 = sha256Hex(out1.trim());
+      const h2 = sha256Hex(out2.trim());
+      const identical = h1 === h2;
+      results.push({
+        level: "V7",
+        name: "Reproducibility",
+        mechanism: `Doble corrida determinista de ${primaryRunnable.name} (seed=${baseSeed})`,
+        demonstrates: "Posibilidad exacta de repetir los resultados.",
+        status: identical ? "passed" : "failed",
+        toolUsed: "Seed Replay Hash Check",
+        details: identical
+          ? `Salidas bit-a-bit idénticas (${h1.slice(0, 22)}...)`
+          : "Divergencia no determinista detectada entre corridas.",
+        durationMs: Date.now() - v7Start,
+      });
+    } catch (err: any) {
+      results.push({
+        level: "V7",
+        name: "Reproducibility",
+        mechanism: "Doble corrida determinista",
+        demonstrates: "Posibilidad de repetir resultados.",
+        status: "failed",
+        toolUsed: "Seed Replay Hash Check",
+        details: (err.stderr || err.message || "Error en replay").toString().trim(),
+        durationMs: Date.now() - v7Start,
+      });
+    }
   }
 
   const allPassed = results.every((r) => r.status === "passed");
   const digest = sha256Hex(JSON.stringify(results));
 
-  res.json({
+  return {
     domain,
     seed: Number(seed) || 42,
     allPassed,
-    highestLevel: allPassed ? "V7" : results.filter((r) => r.status === "passed").slice(-1)[0]?.level || "V1",
+    highestLevel: results.filter((r) => r.status === "passed").slice(-1)[0]?.level || "V1",
     verificationDigest: digest,
     results,
     timestamp: new Date().toISOString(),
-  });
+  };
+}
+
+// Dynamic Formal Verification Ladder (V1 - V7) Executed Against Active Workspace Files
+app.post("/api/verify/run", async (req, res) => {
+  const { seed = 42, domain = "MORPH", files } = req.body as {
+    seed?: number;
+    domain?: string;
+    files?: Array<{ name: string; content: string }>;
+  };
+
+  const out = await runVerificationLadder(WORKSPACE_ROOT, { seed, domain, files });
+  res.json(out);
 });
 
 // CSG Work Attestation (Ed25519 signature over canonical manifest, NO encryption / NO .nexus.pkg)
 app.post("/api/csg/attest", (req, res) => {
   const {
-    project = "MORPH",
+    project = "NEXUS-Project",
     domain = "MORPH",
-    artifact = "morph_mwis.py",
-    authorship = "dcpracmatic (Ingeniero Responsable)",
-    environment = "Localhost Python 3.11 + GCC 17",
+    artifact = "",
+    artifactContent: providedContent = "",
+    authorship = "Ingeniero Responsable",
+    environment = "NEXUS Sandbox",
     executionDigest = "none",
     testsDigest = "none",
     evidenceHashes = [],
-    verificationHighestLevel = "V7",
+    verificationHighestLevel = "V1",
     seed = 42,
   } = req.body as Record<string, any>;
 
@@ -1142,7 +2032,9 @@ app.post("/api/csg/attest", (req, res) => {
   const artifactContent =
     safePath && fs.existsSync(safePath)
       ? fs.readFileSync(safePath, "utf-8")
-      : DEFAULT_FILES[artifact] || "";
+      : typeof providedContent === "string"
+      ? providedContent
+      : "";
   const artifactSha256 = sha256Hex(artifactContent);
   const timestamp = new Date().toISOString();
 
@@ -1150,7 +2042,7 @@ app.post("/api/csg/attest", (req, res) => {
     manifestVersion: "CSG-ATTESTATION-1.0",
     project,
     domain,
-    artifact,
+    artifact: artifact || "workspace",
     authorship,
     artifactSha256,
     environment,
@@ -1630,7 +2522,16 @@ app.post("/api/autobuild/execute-audit", async (req, res) => {
     };
   });
 
-  const passed = staticCheckPassed && solutionRanOk && testsPassed && exitCode === 0;
+  const securityFindings = scanCodeSecurity([
+    { name: solutionFilename, content: solutionCode },
+    { name: testFilename, content: testCode },
+    ...additionalFiles,
+  ]);
+  const highFindings = securityFindings.filter((f) => f.severity === "high");
+  const securityClean = highFindings.length === 0;
+  const assertionCount = countTestAssertions(testCode);
+
+  const passed = staticCheckPassed && solutionRanOk && testsPassed && exitCode === 0 && securityClean;
 
   res.json({
     passed,
@@ -1639,8 +2540,14 @@ app.post("/api/autobuild/execute-audit", async (req, res) => {
     solutionRanOk,
     testsPassed,
     reproducibilityPassed,
+    securityClean,
+    securityFindings,
+    assertionCount,
     stdout: stdoutLines,
-    stderr: stderrLines,
+    stderr: [
+      ...stderrLines,
+      ...highFindings.map((h) => `[Seguridad ${h.file}:${h.line}] ${h.message}`),
+    ],
     durationMs: Date.now() - t0,
     solutionSha256: sha256Hex(solutionCode),
     testSha256: sha256Hex(testCode),
@@ -1649,7 +2556,7 @@ app.post("/api/autobuild/execute-audit", async (req, res) => {
   });
 });
 
-// AutoBuild Step 3: Automatic Repair Loop when execution or tests fail
+// AutoBuild Step 3: Automatic Repair Loop with Anti-Reward-Hacking Assertion Guard
 app.post("/api/autobuild/repair", async (req, res) => {
   const {
     goal = "",
@@ -1670,6 +2577,8 @@ app.post("/api/autobuild/repair", async (req, res) => {
     });
   }
 
+  const assertionsBefore = countTestAssertions(String(testCode));
+
   try {
     const response = await ai.models.generateContent({
       model: "gemini-4-hydrogen",
@@ -1683,7 +2592,7 @@ ${(declarations || []).map((d: string, i: number) => `${i + 1}. ${d}`).join("\n"
 Código actual:
 ${String(solutionCode).slice(0, 6000)}
 
-Pruebas actuales:
+Pruebas actuales (${assertionsBefore} aserciones activas — prohibido reducirlas):
 ${String(testCode).slice(0, 4000)}
 
 Salida stdout observada:
@@ -1710,8 +2619,19 @@ Devuelve JSON estricto con: repairDiagnosis, solutionCode, testCode.`,
     });
 
     const parsed = JSON.parse((response.text || "{}").replace(/```json|```/g, "").trim());
+    const candidateTestCode = String(parsed.testCode || testCode);
+    const assertionsAfter = countTestAssertions(candidateTestCode);
+    const strippedAssertions = assertionsBefore > 0 && assertionsAfter < assertionsBefore;
+
     res.json({
-      ...parsed,
+      repairDiagnosis: strippedAssertions
+        ? `${parsed.repairDiagnosis || "Parche aplicado"} [Protección activa: se bloquearon eliminaciones de aserciones en pruebas (${assertionsAfter}/${assertionsBefore}), conservando la suite original].`
+        : parsed.repairDiagnosis,
+      solutionCode: parsed.solutionCode || solutionCode,
+      testCode: strippedAssertions ? String(testCode) : candidateTestCode,
+      assertionsBefore,
+      assertionsAfter: strippedAssertions ? assertionsBefore : assertionsAfter,
+      assertionsPreserved: !strippedAssertions,
       modelUsed: "gemini-4-hydrogen",
       timestamp: new Date().toISOString(),
     });
@@ -1869,6 +2789,528 @@ app.post("/api/connectors/test", async (req, res) => {
       latencyMs: Date.now() - t0,
     });
   }
+});
+
+// ============================================================================
+// NEXUS External Agent Skill Gateway & Per-User Isolated Execution Hardware
+// ============================================================================
+
+async function getExecutionHardwareSnapshot(userWorkspace?: string) {
+  const cpus = os.cpus();
+  const cpuModel = cpus[0]?.model || "Host Compute Core";
+  const cores = cpus.length || 1;
+  const totalMb = Math.round(os.totalmem() / (1024 * 1024));
+  const freeMb = Math.round(os.freemem() / (1024 * 1024));
+
+  const checkBin = async (bin: string, args: string[]): Promise<string | null> => {
+    try {
+      const { stdout, stderr } = await execFileAsync(bin, args, {
+        timeout: 2000,
+        env: SANDBOX_ENV,
+      });
+      return (stdout || stderr || "").trim().split("\n")[0] || "available";
+    } catch {
+      return null;
+    }
+  };
+
+  const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
+  const [pythonVer, gccVer, gppVer, tsxVer] = await Promise.all([
+    checkBin("python3", ["--version"]),
+    checkBin("gcc", ["--version"]),
+    checkBin("g++", ["--version"]),
+    fs.existsSync(tsxBin) ? checkBin(tsxBin, ["--version"]) : checkBin("tsx", ["--version"]),
+  ]);
+
+  const workspaceFilesCount = userWorkspace ? walkWorkspaceFiles(userWorkspace, userWorkspace).length : 0;
+
+  return {
+    nodeHost: os.hostname(),
+    platform: `${os.platform()} ${os.arch()}`,
+    cpuModel,
+    cores,
+    totalMemoryMb: totalMb,
+    freeMemoryMb: freeMb,
+    loadAvg1m: Number(os.loadavg()[0].toFixed(2)),
+    isolationMode: "per-user-fs-sandbox",
+    workspaceId: userWorkspace ? path.basename(userWorkspace) : "shared",
+    workspaceFilesCount,
+    runtimes: {
+      python3: pythonVer,
+      node: process.version,
+      tsx: tsxVer ? tsxVer : fs.existsSync(tsxBin) ? "available" : null,
+      gcc: gccVer,
+      gpp: gppVer,
+    },
+    csgPublicKeyFingerprint,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+function extractSkillTokenFromRequest(req: express.Request): string | null {
+  const headerKey = req.headers["x-api-key"];
+  if (typeof headerKey === "string" && headerKey.trim()) {
+    return headerKey.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+function authenticateSkillAgent(
+  req: express.Request,
+  res: express.Response,
+  requiredScope?: SkillTokenScope
+): { token: NexusSkillTokenPayload; workspaceRoot: string } | null {
+  const rawToken = extractSkillTokenFromRequest(req);
+  if (!rawToken) {
+    res.status(401).json({
+      error: "Falta API_KEY_TOKEN_NEXUS en Authorization: Bearer <token> o cabecera x-api-key.",
+    });
+    return null;
+  }
+  const verified = verifyNexusSkillToken(rawToken);
+  if (!verified) {
+    res.status(401).json({
+      error: "API_KEY_TOKEN_NEXUS inválido, revocado o expirado.",
+    });
+    return null;
+  }
+  if (requiredScope === "full_skill" && verified.scope !== "full_skill") {
+    res.status(403).json({
+      error: "Este API_KEY_TOKEN_NEXUS tiene alcance 'verify_only' y no permite escritura ni ejecución directa.",
+    });
+    return null;
+  }
+  const workspaceRoot = getUserSkillWorkspaceRoot(verified.uid);
+  return { token: verified, workspaceRoot };
+}
+
+function buildSkillMarkdown(baseUrl: string): string {
+  return `---
+name: nexus-execution-skill
+description: Conecta un agente externo (Claude Code, Cursor, scripts Python/TS o bots propios) al entorno de hardware de ejecución independiente y verificación formal V1–V7 de NEXUS mediante API_KEY_TOKEN_NEXUS.
+---
+
+# NEXUS Execution & Verification Skill
+
+Usa esta Skill cuando tu agente necesite compilar, ejecutar código real en hardware independiente aislado por cuenta de usuario, correr la escalera de verificación formal V1–V7 o firmar evidencia criptográfica Ed25519 sin depender de la máquina donde corre el modelo.
+
+## Autenticación por Cuenta de Usuario
+
+Configura tu token personal emitido desde **Auditoría -> Skill & API Agentes**:
+
+\`\`\`bash
+export API_KEY_TOKEN_NEXUS="nxs_live_..."
+export NEXUS_BASE_URL="${baseUrl}"
+\`\`\`
+
+Envía el token en cada petición mediante:
+- \`Authorization: Bearer $API_KEY_TOKEN_NEXUS\`
+- o cabecera \`x-api-key: $API_KEY_TOKEN_NEXUS\`
+
+Cada token queda vinculado al UID del usuario propietario y monta un **workspace independiente y aislado** (\`/sandbox/<uid>\`).
+
+## Endpoints Disponibles
+
+1. **\`GET ${baseUrl}/api/skill/hardware\`** — Inspeccionar CPU, RAM disponible, compiladores activos (\`python3\`, \`node\`, \`tsx\`, \`gcc\`, \`g++\`) y estado del espacio aislado del usuario.
+2. **\`GET ${baseUrl}/api/skill/workspace/files\`** — Listar archivos actuales en el espacio aislado del usuario.
+3. **\`POST ${baseUrl}/api/skill/workspace/files\`** *(alcance \`full_skill\`)* — Sincronizar archivos \`{ files: [{ name, content }] }\` en el espacio aislado.
+4. **\`POST ${baseUrl}/api/skill/execute\`** *(alcance \`full_skill\`)* — Ejecutar código directo (\`language\`: \`python\` | \`node\` | \`typescript\` | \`c\` | \`cpp\`, \`code\`, \`filename\`, \`files\`, \`seed\`) o comandos permitidos (\`command\`) sobre el hardware independiente de NEXUS.
+5. **\`POST ${baseUrl}/api/skill/verify\`** — Ejecutar verificación formal real V1–V7 (sintaxis, seguridad, tipos, pruebas unitarias, estrés multi-semilla, dependencias, anti-trampa y reproducibilidad bit-a-bit).
+6. **\`POST ${baseUrl}/api/skill/attest\`** — Emitir manifiesto firmado Ed25519 verificable sobre un artefacto del espacio aislado.
+
+## Ejemplo rápido (cURL)
+
+\`\`\`bash
+curl -sS -X POST "${baseUrl}/api/skill/execute" \\
+  -H "Authorization: Bearer $API_KEY_TOKEN_NEXUS" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "language": "python",
+    "filename": "solve.py",
+    "code": "import os\\nprint(\\"NEXUS_HW_OK\\", os.environ.get(\\"NEXUS_SEED\\"))",
+    "seed": 42
+  }'
+\`\`\`
+`;
+}
+
+// Mint a per-user API_KEY_TOKEN_NEXUS (requires valid verified Firebase ID token)
+app.post("/api/skill/tokens/issue", async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.toLowerCase().startsWith("bearer ")) {
+    return res.status(401).json({ error: "Debes iniciar sesión con tu cuenta verificada." });
+  }
+  const idToken = authHeader.slice(7).trim();
+  const { label = "Agente Externo", scope = "full_skill" } = req.body as {
+    label?: string;
+    scope?: SkillTokenScope;
+  };
+
+  try {
+    const user = await verifyFirebaseIdToken(idToken);
+    const cleanLabel = String(label || "Agente Externo").trim().slice(0, 80) || "Agente Externo";
+    const cleanScope: SkillTokenScope = scope === "verify_only" ? "verify_only" : "full_skill";
+    const issued = issueNexusSkillToken({
+      uid: user.uid,
+      label: cleanLabel,
+      scope: cleanScope,
+    });
+
+    // Ensure isolated workspace exists immediately for this account
+    const workspaceRoot = getUserSkillWorkspaceRoot(user.uid);
+    const hardware = await getExecutionHardwareSnapshot(workspaceRoot);
+
+    res.json({
+      ...issued,
+      ownerId: user.uid,
+      label: cleanLabel,
+      scope: cleanScope,
+      workspaceId: path.basename(workspaceRoot),
+      hardware,
+    });
+  } catch (err: any) {
+    res.status(401).json({
+      error: err.message || "No se pudo verificar la identidad de la cuenta.",
+    });
+  }
+});
+
+// Revoke an API_KEY_TOKEN_NEXUS on server (requires verified Firebase ID token)
+app.post("/api/skill/tokens/revoke", async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.toLowerCase().startsWith("bearer ")) {
+    return res.status(401).json({ error: "Debes iniciar sesión con tu cuenta verificada." });
+  }
+  const idToken = authHeader.slice(7).trim();
+  const { tokenId = "" } = req.body as { tokenId?: string };
+  const cleanId = String(tokenId).trim();
+  if (!cleanId || cleanId.length > 120) {
+    return res.status(400).json({ error: "Identificador de token inválido." });
+  }
+
+  try {
+    await verifyFirebaseIdToken(idToken);
+    persistRevokedTokenId(cleanId);
+    res.json({ revoked: true, tokenId: cleanId });
+  } catch (err: any) {
+    res.status(401).json({ error: err.message || "No autorizado para revocar tokens." });
+  }
+});
+
+// Public Machine-Readable Skill Manifest + Downloadable SKILL.md
+app.get("/api/skill/manifest", (req, res) => {
+  const proto = (req.headers["x-forwarded-proto"] as string) || req.protocol || "https";
+  const host = (req.headers["x-forwarded-host"] as string) || req.get("host") || "localhost:3000";
+  const baseUrl = `${proto}://${host}`;
+
+  res.json({
+    name: "nexus-execution-skill",
+    version: "1.0.0",
+    authHeader: "Authorization: Bearer <API_KEY_TOKEN_NEXUS>",
+    altAuthHeader: "x-api-key: <API_KEY_TOKEN_NEXUS>",
+    baseUrl,
+    endpoints: [
+      { method: "GET", path: "/api/skill/hardware", scope: "verify_only|full_skill", summary: "Hardware disponible, compiladores y espacio aislado por cuenta" },
+      { method: "GET", path: "/api/skill/workspace/files", scope: "verify_only|full_skill", summary: "Listar archivos en el espacio aislado del usuario" },
+      { method: "POST", path: "/api/skill/workspace/files", scope: "full_skill", summary: "Sincronizar archivos al espacio aislado del usuario" },
+      { method: "POST", path: "/api/skill/execute", scope: "full_skill", summary: "Ejecutar código Python/Node/TS/C/C++ o comando permitido en hardware independiente" },
+      { method: "POST", path: "/api/skill/verify", scope: "verify_only|full_skill", summary: "Ejecutar escalera formal V1–V7 sobre el espacio aislado" },
+      { method: "POST", path: "/api/skill/attest", scope: "verify_only|full_skill", summary: "Firmar artefacto con autoridad Ed25519 CSG" },
+    ],
+    skillMarkdown: buildSkillMarkdown(baseUrl),
+  });
+});
+
+// Authenticated: Inspect Independent Execution Hardware for Token Owner
+app.get("/api/skill/hardware", async (req, res) => {
+  const authCtx = authenticateSkillAgent(req, res);
+  if (!authCtx) return;
+
+  const hardware = await getExecutionHardwareSnapshot(authCtx.workspaceRoot);
+  res.json({
+    connected: true,
+    ownerId: authCtx.token.uid,
+    tokenId: authCtx.token.tid,
+    tokenLabel: authCtx.token.label,
+    scope: authCtx.token.scope,
+    hardware,
+  });
+});
+
+// Authenticated: List files in Token Owner's Isolated Workspace
+app.get("/api/skill/workspace/files", (req, res) => {
+  const authCtx = authenticateSkillAgent(req, res);
+  if (!authCtx) return;
+
+  const fileNames = walkWorkspaceFiles(authCtx.workspaceRoot, authCtx.workspaceRoot);
+  const files = fileNames.map((name) => {
+    const full = path.resolve(authCtx.workspaceRoot, name);
+    const content = fs.readFileSync(full, "utf-8");
+    return {
+      name,
+      bytes: Buffer.byteLength(content, "utf-8"),
+      sha256: sha256Hex(content),
+    };
+  });
+
+  res.json({
+    ownerId: authCtx.token.uid,
+    workspaceId: path.basename(authCtx.workspaceRoot),
+    count: files.length,
+    files,
+  });
+});
+
+// Authenticated (full_skill): Sync files to Token Owner's Isolated Workspace
+app.post("/api/skill/workspace/files", (req, res) => {
+  const authCtx = authenticateSkillAgent(req, res, "full_skill");
+  if (!authCtx) return;
+
+  const { files } = req.body as { files?: Array<{ name: string; content: string }> };
+  if (!Array.isArray(files)) {
+    return res.status(400).json({ error: "Se esperaba un arreglo 'files' con { name, content }." });
+  }
+
+  const saved: Array<{ name: string; sha256: string }> = [];
+  for (const f of files.slice(0, 30)) {
+    const safe = resolveSafePathInRoot(authCtx.workspaceRoot, f?.name);
+    if (!safe || typeof f?.content !== "string" || f.content.length > 512_000) continue;
+    fs.mkdirSync(path.dirname(safe), { recursive: true });
+    fs.writeFileSync(safe, f.content, "utf-8");
+    const rel = path.relative(authCtx.workspaceRoot, safe).replace(/\\/g, "/");
+    saved.push({ name: rel, sha256: sha256Hex(f.content) });
+  }
+
+  res.json({
+    ownerId: authCtx.token.uid,
+    workspaceId: path.basename(authCtx.workspaceRoot),
+    savedCount: saved.length,
+    saved,
+  });
+});
+
+// Authenticated (full_skill): Execute Code or Command on Independent Per-User Hardware
+app.post("/api/skill/execute", async (req, res) => {
+  const authCtx = authenticateSkillAgent(req, res, "full_skill");
+  if (!authCtx) return;
+
+  const {
+    language = "python",
+    filename,
+    code,
+    files,
+    command,
+    seed = 42,
+  } = req.body as {
+    language?: "python" | "node" | "typescript" | "c" | "cpp";
+    filename?: string;
+    code?: string;
+    files?: Array<{ name: string; content: string }>;
+    command?: string;
+    seed?: number;
+  };
+
+  const sandboxEnv = {
+    ...buildSandboxEnv(authCtx.workspaceRoot),
+    NEXUS_SEED: String(Number(seed) || 42),
+  };
+
+  // Optional batch files sync before execution
+  if (Array.isArray(files)) {
+    for (const f of files.slice(0, 30)) {
+      const safe = resolveSafePathInRoot(authCtx.workspaceRoot, f?.name);
+      if (!safe || typeof f?.content !== "string" || f.content.length > 512_000) continue;
+      fs.mkdirSync(path.dirname(safe), { recursive: true });
+      fs.writeFileSync(safe, f.content, "utf-8");
+    }
+  }
+
+  // Branch A: Allowlisted command execution inside isolated user workspace
+  if (typeof command === "string" && command.trim() && !code) {
+    const cmdRes = await runControlledCommandInRoot(authCtx.workspaceRoot, command, "external");
+    const hardware = await getExecutionHardwareSnapshot(authCtx.workspaceRoot);
+    return res.json({
+      ok: cmdRes.exitCode === 0,
+      mode: "command",
+      ...cmdRes,
+      ownerId: authCtx.token.uid,
+      tokenLabel: authCtx.token.label,
+      hardware,
+    });
+  }
+
+  // Branch B: Direct source execution across supported languages
+  if (typeof code !== "string" || !code.trim()) {
+    return res.status(400).json({ error: "Proporciona 'code' o 'command' para ejecutar en el hardware de NEXUS." });
+  }
+
+  const policy = checkCommandPolicy(code);
+  if (!policy.allowed) {
+    return res.status(403).json({
+      error: policy.explanation,
+      rulesViolated: policy.rulesViolated,
+    });
+  }
+
+  const defaultExt: Record<string, string> = {
+    python: "agent_task.py",
+    node: "agent_task.mjs",
+    typescript: "agent_task.ts",
+    c: "agent_task.c",
+    cpp: "agent_task.cpp",
+  };
+  const targetName = (filename && filename.trim()) || defaultExt[language] || "agent_task.py";
+  const safePath = resolveSafePathInRoot(authCtx.workspaceRoot, targetName);
+  if (!safePath) {
+    return res.status(400).json({ error: "Nombre de archivo inválido para el espacio aislado." });
+  }
+
+  fs.mkdirSync(path.dirname(safePath), { recursive: true });
+  fs.writeFileSync(safePath, code, "utf-8");
+  const relPath = path.relative(authCtx.workspaceRoot, safePath).replace(/\\/g, "/");
+  const t0 = Date.now();
+
+  try {
+    let stdout = "";
+    let stderr = "";
+    if (language === "python") {
+      const r = await execFileAsync("python3", [relPath], { cwd: authCtx.workspaceRoot, timeout: 8000, maxBuffer: 512 * 1024, env: sandboxEnv });
+      stdout = r.stdout;
+      stderr = r.stderr;
+    } else if (language === "node") {
+      const r = await execFileAsync("node", [relPath], { cwd: authCtx.workspaceRoot, timeout: 8000, maxBuffer: 512 * 1024, env: sandboxEnv });
+      stdout = r.stdout;
+      stderr = r.stderr;
+    } else if (language === "typescript") {
+      const tsxBin = path.resolve(process.cwd(), "node_modules", ".bin", "tsx");
+      const runnerCmd = fs.existsSync(tsxBin) ? tsxBin : "tsx";
+      const r = await execFileAsync(runnerCmd, [relPath], { cwd: authCtx.workspaceRoot, timeout: 10000, maxBuffer: 512 * 1024, env: sandboxEnv });
+      stdout = r.stdout;
+      stderr = r.stderr;
+    } else if (language === "c" || language === "cpp") {
+      const comp = language === "c" ? "gcc" : "g++";
+      const std = language === "c" ? "-std=c11" : "-std=c++17";
+      const outBin = path.resolve(authCtx.workspaceRoot, "_skill_exec_bin");
+      await execFileAsync(comp, ["-O2", std, relPath, "-o", outBin], { cwd: authCtx.workspaceRoot, timeout: 8000, env: sandboxEnv });
+      const r = await execFileAsync(outBin, [], { cwd: authCtx.workspaceRoot, timeout: 5000, maxBuffer: 512 * 1024, env: sandboxEnv });
+      stdout = r.stdout;
+      stderr = r.stderr;
+    } else {
+      return res.status(400).json({ error: `Lenguaje no soportado: ${language}` });
+    }
+
+    const hardware = await getExecutionHardwareSnapshot(authCtx.workspaceRoot);
+    res.json({
+      ok: true,
+      mode: "execute",
+      exitCode: 0,
+      language,
+      filename: relPath,
+      sha256: sha256Hex(code),
+      stdout: stdout.trim(),
+      stderr: stderr.trim(),
+      durationMs: Date.now() - t0,
+      ownerId: authCtx.token.uid,
+      tokenLabel: authCtx.token.label,
+      hardware,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    const hardware = await getExecutionHardwareSnapshot(authCtx.workspaceRoot);
+    res.json({
+      ok: false,
+      mode: "execute",
+      exitCode: typeof err.code === "number" ? err.code : 1,
+      language,
+      filename: relPath,
+      sha256: sha256Hex(code),
+      stdout: (err.stdout || "").toString().trim(),
+      stderr: (err.stderr || err.message || "Error de ejecución").toString().trim(),
+      durationMs: Date.now() - t0,
+      ownerId: authCtx.token.uid,
+      tokenLabel: authCtx.token.label,
+      hardware,
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+// Authenticated (full_skill | verify_only): Run V1-V7 Formal Verification on Isolated Space
+app.post("/api/skill/verify", async (req, res) => {
+  const authCtx = authenticateSkillAgent(req, res);
+  if (!authCtx) return;
+
+  const { seed = 42, domain = "MORPH", files } = req.body as {
+    seed?: number;
+    domain?: string;
+    files?: Array<{ name: string; content: string }>;
+  };
+
+  // Only allow file sync during verify if token has full_skill scope
+  const filesToSync = authCtx.token.scope === "full_skill" ? files : undefined;
+  const out = await runVerificationLadder(authCtx.workspaceRoot, { seed, domain, files: filesToSync });
+  res.json({
+    ...out,
+    ownerId: authCtx.token.uid,
+    workspaceId: path.basename(authCtx.workspaceRoot),
+    tokenLabel: authCtx.token.label,
+  });
+});
+
+// Authenticated: CSG Ed25519 Attestation over Isolated User Artifact
+app.post("/api/skill/attest", (req, res) => {
+  const authCtx = authenticateSkillAgent(req, res);
+  if (!authCtx) return;
+
+  const {
+    project = "NEXUS-Agent-Skill",
+    domain = "MORPH",
+    artifact = "",
+    artifactContent: providedContent = "",
+    verificationHighestLevel = "V1",
+    seed = 42,
+  } = req.body as Record<string, any>;
+
+  const safePath = resolveSafePathInRoot(authCtx.workspaceRoot, String(artifact || ""));
+  const artifactContent =
+    safePath && fs.existsSync(safePath)
+      ? fs.readFileSync(safePath, "utf-8")
+      : typeof providedContent === "string"
+      ? providedContent
+      : "";
+  const artifactSha256 = sha256Hex(artifactContent);
+  const timestamp = new Date().toISOString();
+
+  const manifestBody = {
+    manifestVersion: "CSG-ATTESTATION-1.0",
+    project: String(project).slice(0, 120),
+    domain: String(domain).slice(0, 20),
+    artifact: String(artifact || "workspace").slice(0, 180),
+    authorship: `agent-skill:${authCtx.token.uid}:${authCtx.token.label}`,
+    artifactSha256,
+    environment: `NEXUS Isolated Skill (${path.basename(authCtx.workspaceRoot)})`,
+    executionDigest: "skill-exec",
+    testsDigest: "skill-verify",
+    evidenceHashes: [],
+    verificationHighestLevel: String(verificationHighestLevel),
+    seed: Number(seed) || 42,
+    timestamp,
+    status: "VALIDATED",
+    publicKeyFingerprint: csgPublicKeyFingerprint,
+  };
+
+  const canonicalPayload = canonicalStringify(manifestBody);
+  const signature = crypto.sign(null, Buffer.from(canonicalPayload, "utf-8"), csgKeyPair.privateKey);
+
+  res.json({
+    ...manifestBody,
+    ed25519Signature: signature.toString("base64"),
+    canonicalPayload,
+  });
 });
 
 async function startServer() {

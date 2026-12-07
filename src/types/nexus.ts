@@ -32,6 +32,50 @@ export interface AutoBuildAuditLogEntry {
   sha256?: string;
 }
 
+export interface CodeSecurityFinding {
+  file: string;
+  line: number;
+  severity: "high" | "medium";
+  message: string;
+}
+
+export interface AgentEditDiffHunk {
+  type: "ctx" | "add" | "del";
+  text: string;
+}
+
+export interface AgentFileEdit {
+  filename: string;
+  action: "create" | "modify" | "delete";
+  content: string;
+  rationale: string;
+  diff: {
+    added: number;
+    removed: number;
+    hunks: AgentEditDiffHunk[];
+  };
+  policyAllowed: boolean;
+  securityWarnings: CodeSecurityFinding[];
+  assertionsDelta: number;
+}
+
+export interface AgentPatchProposal {
+  understanding: string;
+  planSteps: string[];
+  acceptanceCriteria: string[];
+  suggestedCommand: string;
+  notebookSnippet?: string;
+  edits: AgentFileEdit[];
+  modelUsed: string;
+  timestamp: string;
+}
+
+export interface WorkspaceSearchMatch {
+  file: string;
+  line: number;
+  preview: string;
+}
+
 export interface AutoBuildSessionResult {
   completed: boolean;
   iterationsUsed: number;
@@ -51,6 +95,9 @@ export interface AutoBuildSessionResult {
   solutionRanOk: boolean;
   testsPassed: boolean;
   reproducibilityPassed: boolean;
+  securityClean?: boolean;
+  securityFindings?: CodeSecurityFinding[];
+  assertionsPreserved?: boolean;
   stdout: string[];
   stderr: string[];
   declarationResults: AutoBuildDeclarationResult[];
@@ -252,5 +299,57 @@ export interface TerminalEntry {
   exitCode: number;
   durationMs: number;
   environment: ExecutionEnvironment;
+  timestamp: string;
+}
+
+export type SkillTokenScope = "full_skill" | "verify_only";
+
+export interface AgentSkillTokenRecord {
+  id: string;
+  ownerId: string;
+  label: string;
+  tokenPrefix: string;
+  tokenHash: string;
+  scope: SkillTokenScope;
+  status: "active" | "revoked";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SkillHardwareProfile {
+  nodeHost: string;
+  platform: string;
+  cpuModel: string;
+  cores: number;
+  totalMemoryMb: number;
+  freeMemoryMb: number;
+  loadAvg1m: number;
+  isolationMode: string;
+  workspaceId: string;
+  workspaceFilesCount: number;
+  runtimes: {
+    python3: string | null;
+    node: string;
+    tsx: string | null;
+    gcc: string | null;
+    gpp: string | null;
+  };
+  csgPublicKeyFingerprint: string;
+  timestamp: string;
+}
+
+export interface SkillExecuteResult {
+  ok: boolean;
+  mode: "execute" | "command";
+  exitCode: number;
+  language?: string;
+  filename?: string;
+  sha256?: string;
+  stdout: string | string[];
+  stderr: string | string[];
+  durationMs: number;
+  ownerId: string;
+  tokenLabel: string;
+  hardware?: SkillHardwareProfile;
   timestamp: string;
 }

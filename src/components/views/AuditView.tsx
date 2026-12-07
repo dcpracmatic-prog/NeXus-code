@@ -7,6 +7,7 @@ import {
 } from "../../types/nexus";
 import { VerificationView } from "./VerificationView";
 import { AttestationView } from "./AttestationView";
+import { AgentSkillView } from "./AgentSkillView";
 
 interface AuditViewProps {
   config: NexusWorkbenchConfig;
@@ -19,6 +20,7 @@ interface AuditViewProps {
   attestation: CsgWorkAttestation | null;
   onUpdateAttestation: (att: CsgWorkAttestation) => void;
   onPromoteComplete: () => void;
+  onNavigateToAuth?: () => void;
 }
 
 export const AuditView: React.FC<AuditViewProps> = ({
@@ -32,13 +34,14 @@ export const AuditView: React.FC<AuditViewProps> = ({
   attestation,
   onUpdateAttestation,
   onPromoteComplete,
+  onNavigateToAuth,
 }) => {
-  const [subTab, setSubTab] = useState<"verification" | "provenance">("verification");
+  const [subTab, setSubTab] = useState<"verification" | "provenance" | "skill">("verification");
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-zinc-900/80 rounded-md border border-zinc-800 w-fit">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-900/80 rounded-md border border-zinc-800 w-fit">
           <button
             type="button"
             onClick={() => setSubTab("verification")}
@@ -61,6 +64,17 @@ export const AuditView: React.FC<AuditViewProps> = ({
           >
             Procedencia CSG (Opcional · Sin Encriptación)
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("skill")}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-sm transition-colors ${
+              subTab === "skill"
+                ? "bg-zinc-800 text-zinc-50"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            Skill & API Agentes (API_KEY_TOKEN_NEXUS)
+          </button>
         </div>
 
         <span className="text-xs text-zinc-400">
@@ -68,15 +82,18 @@ export const AuditView: React.FC<AuditViewProps> = ({
         </span>
       </div>
 
-      {subTab === "verification" ? (
+      {subTab === "verification" && (
         <VerificationView
           config={config}
           onUpdateConfig={onUpdateConfig}
+          files={files}
           verificationResults={verificationResults}
           verificationDigest={verificationDigest}
           onVerificationComplete={onVerificationComplete}
         />
-      ) : (
+      )}
+
+      {subTab === "provenance" && (
         <AttestationView
           config={config}
           files={files}
@@ -87,6 +104,10 @@ export const AuditView: React.FC<AuditViewProps> = ({
           onUpdateAttestation={onUpdateAttestation}
           onPromoteComplete={onPromoteComplete}
         />
+      )}
+
+      {subTab === "skill" && (
+        <AgentSkillView onNavigateToAuth={onNavigateToAuth} />
       )}
     </div>
   );

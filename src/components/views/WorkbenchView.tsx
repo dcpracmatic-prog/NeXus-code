@@ -10,6 +10,8 @@ import {
   ExecutionEnvironment,
   VerificationLevelResult,
   CsgWorkAttestation,
+  AgentPatchProposal,
+  WorkspaceSearchMatch,
 } from "../../types/nexus";
 import {
   Play,
@@ -27,6 +29,10 @@ import {
   Cloud,
   Trash2,
   Upload,
+  Search,
+  RotateCcw,
+  ShieldCheck,
+  X,
 } from "lucide-react";
 import { useFirebase } from "../../contexts/FirebaseContext";
 import {
@@ -102,15 +108,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   const [statusNotice, setStatusNotice] = useState<{ type: "ok" | "error"; text: string } | null>(null);
   const { user, emailVerified } = useFirebase();
 
-  const [loopGoal, setLoopGoal] = useState("");
-  const [loopLoading, setLoopLoading] = useState(false);
-  const [loopProposal, setLoopProposal] = useState<{
-    understanding: string;
-    planSteps: string[];
-    acceptanceCriteria: string[];
-    notebookSnippet: string;
-    modelUsed: string;
-  } | null>(null);
+  const [agentGoal, setAgentGoal] = useState("");
+  const [agentLoading, setAgentLoading] = useState(false);
+  const [agentProposal, setAgentProposal] = useState<AgentPatchProposal | null>(null);
+  const [checkpointFiles, setCheckpointFiles] = useState<WorkspaceFile[] | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [searchMatches, setSearchMatches] = useState<WorkspaceSearchMatch[] | null>(null);
 
   const activeFile = files.find((f) => f.name === selectedFileName) || files[0] || null;
 
@@ -122,9 +126,13 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   for (const f of files.slice(0, 3)) {
     if (f.language === "python") dynamicQuickCommands.push(`python3 ${f.name}`);
     else if (f.language === "javascript") dynamicQuickCommands.push(`node ${f.name}`);
+    else if (f.language === "typescript") dynamicQuickCommands.push(`tsx ${f.name}`);
+    else if (f.language === "c") dynamicQuickCommands.push(`gcc ${f.name}`);
     else if (f.language === "cpp") dynamicQuickCommands.push(`g++ ${f.name}`);
   }
+  if (files.some((f) => f.language === "typescript")) dynamicQuickCommands.push("tsc");
   dynamicQuickCommands.push("ls");
+  dynamicQuickCommands.push("help");
 
   const handleSaveFilesToSandbox = async (updatedFiles = files) => {
     setSavingFiles(true);
@@ -389,47 +397,135 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
     setCenterPane("notebook");
   };
 
-  const handleProposeWithLlm = async (e: React.FormEvent) => {
+  const handleProposeWithAgent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!loopGoal.trim()) return;
-    setLoopLoading(true);
+    if (!agentGoal.trim()) return;
+    setAgentLoading(true);
     setStatusNotice(null);
     onChangeStage("Understand");
     try {
       const lastErr = terminalHistory.slice(-1)[0]?.stderr?.join("\n") || "";
-      const res = await fetch("/api/llm/loop-propose", {
+      const res = await fetch("/api/workbench/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          goal: loopGoal,
-          currentCode: activeFile?.content || "",
+          goal: agentGoal,
+          files: files.map((f) => ({ name: f.name, content: f.content })),
+          activeFile: activeFile?.name || "",
           lastError: lastErr,
           domain: config.activeDomain,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
-        throw new Error(data.error || "Error al consultar LLM Gateway");
+        throw new Error(data.error || "Error al consultar el Agente Multi-Archivo");
       }
-      setLoopProposal(data);
+      setAgentProposal(data);
       onChangeStage("Plan");
     } catch (err: any) {
       setStatusNotice({ type: "error", text: err.message });
     } finally {
-      setLoopLoading(false);
+      setAgentLoading(false);
     }
   };
 
+  const handleApplyAgentEdits = async (andRun: boolean) => {
+    if (!agentProposal) return;
+    const blocked = agentProposal.edits.filter((ed) => !ed.policyAllowed);
+    if (blocked.length > 0) {
+      setStatusNotice({
+        type: "error",
+        text: `Edición bloqueada por seguridad en: ${blocked.map((b) => b.filename).join(", ")}.`,
+      });
+      return;
+    }
+
+    // Store checkpoint before modifying files
+    setCheckpointFiles(files.map((f) => ({ ...f })));
+
+    const nextMap = new Map(files.map((f) => [f.name, { ...f }]));
+    const now = new Date().toISOString();
+    let firstTouched = "";
+
+    for (const edit of agentProposal.edits) {
+      if (edit.action === "delete") {
+        nextMap.delete(edit.filename);
+      } else {
+        if (!firstTouched) firstTouched = edit.filename;
+        nextMap.set(edit.filename, {
+          name: edit.filename,
+          language: inferLanguage(edit.filename),
+          content: edit.content,
+          updatedAt: now,
+        });
+      }
+    }
+
+    const updated = Array.from(nextMap.values());
+    onUpdateFiles(updated);
+    if (firstTouched) setSelectedFileName(firstTouched);
+    setCenterPane("files");
+    onChangeStage("Implement");
+
+    const cmdToRun = agentProposal.suggestedCommand;
+    setAgentProposal(null);
+    await handleSaveFilesToSandbox(updated);
+
+    if (andRun && cmdToRun) {
+      setTerminalCmd(cmdToRun);
+      await handleExecuteTerminal(cmdToRun);
+    }
+  };
+
+  const handleRollbackCheckpoint = async () => {
+    if (!checkpointFiles) return;
+    const restored = checkpointFiles.map((f) => ({ ...f }));
+    onUpdateFiles(restored);
+    setSelectedFileName(restored[0]?.name || "");
+    setCheckpointFiles(null);
+    await handleSaveFilesToSandbox(restored);
+    setStatusNotice({
+      type: "ok",
+      text: "Checkpoint restaurado: todos los archivos volvieron al estado previo al parche.",
+    });
+  };
+
   const handleInsertProposalCell = () => {
-    if (!loopProposal?.notebookSnippet) return;
+    if (!agentProposal?.notebookSnippet) return;
     const newCell: NotebookCell = {
       id: `cell-ai-${Date.now()}`,
       type: "code",
-      source: loopProposal.notebookSnippet,
+      source: agentProposal.notebookSnippet,
     };
     onUpdateCells([...cells, newCell]);
     setCenterPane("notebook");
     onChangeStage("Implement");
+  };
+
+  const handleSearchWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchMatches(null);
+      return;
+    }
+    setSearching(true);
+    try {
+      const res = await fetch("/api/workbench/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: q,
+          files: files.map((f) => ({ name: f.name, content: f.content })),
+        }),
+      });
+      const data = await res.json();
+      setSearchMatches(data.matches || []);
+    } catch {
+      setSearchMatches([]);
+    } finally {
+      setSearching(false);
+    }
   };
 
   const handleDownloadRepositoryZip = async () => {
@@ -485,23 +581,39 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
         </div>
       </div>
 
-      {/* LLM Assistant */}
+      {/* Multi-File AI Engineering Agent */}
       <div className="border border-zinc-800 bg-zinc-900/40 rounded-lg p-4 space-y-3">
-        <form onSubmit={handleProposeWithLlm} className="flex flex-col sm:flex-row gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="font-semibold text-zinc-200">
+            Agente de Ingeniería Multi-Archivo (Lee todo el workspace y último stderr)
+          </span>
+          {checkpointFiles && (
+            <button
+              type="button"
+              onClick={handleRollbackCheckpoint}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-amber-700/60 bg-amber-950/20 text-amber-300 hover:bg-amber-950/40 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Revertir último parche (Checkpoint)</span>
+            </button>
+          )}
+        </div>
+
+        <form onSubmit={handleProposeWithAgent} className="flex flex-col sm:flex-row gap-2">
           <input
             type="text"
-            value={loopGoal}
-            onChange={(e) => setLoopGoal(e.target.value)}
-            placeholder="Describe un experimento o script Python para generar una celda ejecutable..."
+            value={agentGoal}
+            onChange={(e) => setAgentGoal(e.target.value)}
+            placeholder="Describe qué crear, refactorizar o corregir en múltiples archivos..."
             className="flex-1 bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-2 focus-visible:outline-cyan-500"
           />
           <button
             type="submit"
-            disabled={loopLoading || !loopGoal.trim()}
+            disabled={agentLoading || !agentGoal.trim()}
             className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-md bg-cyan-500 hover:bg-cyan-400 text-zinc-950 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>{loopLoading ? "Planificando..." : "Generar en Notebook"}</span>
+            <span>{agentLoading ? "Analizando proyecto..." : "Proponer Parche"}</span>
           </button>
         </form>
 
@@ -522,22 +634,129 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
           </div>
         )}
 
-        {loopProposal && (
-          <div className="pt-3 border-t border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-            <div className="space-y-1">
-              <div className="text-zinc-200 font-medium">{loopProposal.understanding}</div>
-              <div className="text-zinc-400">
-                {loopProposal.planSteps.join(" · ")}
+        {agentProposal && (
+          <div className="pt-3 border-t border-zinc-800 space-y-4 text-xs">
+            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="text-zinc-100 font-medium">{agentProposal.understanding}</div>
+                <div className="text-zinc-400">
+                  Plan: {agentProposal.planSteps.join(" · ")}
+                </div>
+                {agentProposal.acceptanceCriteria.length > 0 && (
+                  <div className="text-cyan-300 font-mono text-[11px]">
+                    Criterios intactos: {agentProposal.acceptanceCriteria.join(" | ")}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {agentProposal.notebookSnippet && (
+                  <button
+                    type="button"
+                    onClick={handleInsertProposalCell}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-zinc-700 text-zinc-200 hover:bg-zinc-800 font-medium"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>A Notebook</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleApplyAgentEdits(false)}
+                  disabled={agentProposal.edits.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 font-semibold disabled:opacity-40"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Aplicar ({agentProposal.edits.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleApplyAgentEdits(true)}
+                  disabled={agentProposal.edits.length === 0}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold disabled:opacity-40"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Aplicar y Ejecutar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAgentProposal(null)}
+                  aria-label="Descartar propuesta"
+                  className="p-1.5 rounded-md border border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleInsertProposalCell}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-100 hover:bg-white text-zinc-950 font-semibold text-xs transition-colors shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Insertar en Notebook</span>
-            </button>
+
+            {agentProposal.edits.length > 0 && (
+              <div className="space-y-3">
+                {agentProposal.edits.map((edit) => (
+                  <div
+                    key={edit.filename}
+                    className="border border-zinc-800 rounded-md bg-zinc-950 overflow-hidden"
+                  >
+                    <div className="px-3 py-2 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 bg-zinc-900/50">
+                      <div className="flex items-center gap-2 font-mono">
+                        <span
+                          className={`uppercase text-[10px] font-semibold ${
+                            edit.action === "create"
+                              ? "text-emerald-400"
+                              : edit.action === "delete"
+                              ? "text-red-400"
+                              : "text-cyan-400"
+                          }`}
+                        >
+                          {edit.action}
+                        </span>
+                        <span className="text-zinc-100 font-medium">{edit.filename}</span>
+                        <span className="text-emerald-400 tabular-nums">+{edit.diff.added}</span>
+                        <span className="text-red-400 tabular-nums">-{edit.diff.removed}</span>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px]">
+                        {edit.securityWarnings.length === 0 && edit.policyAllowed ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-400">
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                            <span>Verificado limpio</span>
+                          </span>
+                        ) : (
+                          <span className="text-red-400">
+                            {edit.securityWarnings[0]?.message || "Revisión de seguridad requerida"}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {edit.rationale && (
+                      <div className="px-3 py-1.5 text-zinc-400 border-b border-zinc-900">
+                        {edit.rationale}
+                      </div>
+                    )}
+
+                    {edit.diff.hunks.length > 0 && (
+                      <pre className="p-2.5 text-[11px] font-mono overflow-x-auto max-h-48 leading-relaxed">
+                        {edit.diff.hunks.map((line, idx) => (
+                          <div
+                            key={idx}
+                            className={
+                              line.type === "add"
+                                ? "bg-emerald-950/40 text-emerald-300"
+                                : line.type === "del"
+                                ? "bg-red-950/40 text-red-300"
+                                : "text-zinc-400"
+                            }
+                          >
+                            {line.type === "add" ? "+ " : line.type === "del" ? "- " : "  "}
+                            {line.text}
+                          </div>
+                        ))}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -702,6 +921,55 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     Crear
                   </button>
                 </form>
+              )}
+
+              {files.length > 0 && (
+                <div className="space-y-2">
+                  <form onSubmit={handleSearchWorkspace} className="flex gap-2 text-xs">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-2" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => {
+                          setSearchQuery(e.target.value);
+                          if (!e.target.value.trim()) setSearchMatches(null);
+                        }}
+                        placeholder="Buscar texto o símbolo en todos los archivos (grep)..."
+                        className="w-full bg-zinc-950 border border-zinc-800 rounded-md pl-8 pr-3 py-1.5 text-zinc-100 font-mono"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={searching}
+                      className="px-3 py-1.5 rounded-md border border-zinc-700 text-zinc-200 hover:bg-zinc-800"
+                    >
+                      {searching ? "..." : "Buscar"}
+                    </button>
+                  </form>
+
+                  {searchMatches && (
+                    <div className="border border-zinc-800 rounded-md bg-zinc-950 max-h-36 overflow-y-auto divide-y divide-zinc-900 text-[11px] font-mono">
+                      {searchMatches.length === 0 ? (
+                        <div className="px-3 py-2 text-zinc-500">Sin coincidencias en el proyecto.</div>
+                      ) : (
+                        searchMatches.map((m, idx) => (
+                          <button
+                            key={`${m.file}-${m.line}-${idx}`}
+                            type="button"
+                            onClick={() => setSelectedFileName(m.file)}
+                            className="w-full text-left px-3 py-1.5 hover:bg-zinc-900 flex items-center gap-2"
+                          >
+                            <span className="text-cyan-400 shrink-0 tabular-nums">
+                              {m.file}:{m.line}
+                            </span>
+                            <span className="text-zinc-400 truncate">{m.preview}</span>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
 
               {files.length === 0 ? (
@@ -919,7 +1187,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                 type="text"
                 value={terminalCmd}
                 onChange={(e) => setTerminalCmd(e.target.value)}
-                placeholder="Comando (ej. python3 script.py, ls)..."
+                placeholder="Comando (python3, tsx, tsc, grep <texto>, ls, help)..."
                 className="flex-1 bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-xs font-mono text-zinc-100"
               />
               <button

@@ -157,6 +157,23 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidAgentToken(data) {
+      return data.keys().hasAll([
+        'ownerId', 'label', 'tokenPrefix', 'tokenHash', 'scope', 'status', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'label', 'tokenPrefix', 'tokenHash', 'scope', 'status', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.label is string && data.label.size() >= 1 && data.label.size() <= 80
+      && data.tokenPrefix is string && data.tokenPrefix.size() >= 8 && data.tokenPrefix.size() <= 24
+      && data.tokenHash is string && data.tokenHash.size() >= 16 && data.tokenHash.size() <= 100
+      && data.scope is string && data.scope.size() <= 20 && data.scope in ['full_skill', 'verify_only']
+      && data.status is string && data.status.size() <= 20 && data.status in ['active', 'revoked']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /admins/{adminId} {
@@ -339,6 +356,32 @@ service cloud.firestore {
           ])
         ));
       allow delete: if isVerifiedUser() && isValidId(connectorId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /agentTokens/{tokenId} {
+      allow get: if isSignedIn() && isValidId(tokenId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(tokenId)
+        && isValidAgentToken(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(tokenId)
+        && isValidAgentToken(incoming())
+        && (isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && existing().status != 'revoked'
+          && incoming().ownerId == existing().ownerId
+          && incoming().tokenPrefix == existing().tokenPrefix
+          && incoming().tokenHash == existing().tokenHash
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['label', 'status', 'updatedAt'])
+        ));
+      allow delete: if isVerifiedUser() && isValidId(tokenId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
   }
 }

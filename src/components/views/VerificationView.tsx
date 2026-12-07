@@ -3,14 +3,16 @@ import {
   VerificationLevelResult,
   NexusWorkbenchConfig,
   ProjectDomainId,
+  WorkspaceFile,
 } from "../../types/nexus";
 import { DOMAIN_PROFILES } from "../../data/nexusArchitecture";
-import { Play, CheckCircle2, XCircle, ShieldCheck, Download } from "lucide-react";
+import { Play, CheckCircle2, XCircle, MinusCircle, ShieldCheck, Download } from "lucide-react";
 import { downloadJsonFile } from "../../utils/repoExport";
 
 interface VerificationViewProps {
   config: NexusWorkbenchConfig;
   onUpdateConfig: (next: NexusWorkbenchConfig) => void;
+  files: WorkspaceFile[];
   verificationResults: VerificationLevelResult[];
   verificationDigest: string;
   onVerificationComplete: (results: VerificationLevelResult[], digest: string) => void;
@@ -19,12 +21,14 @@ interface VerificationViewProps {
 export const VerificationView: React.FC<VerificationViewProps> = ({
   config,
   onUpdateConfig,
+  files,
   verificationResults,
   verificationDigest,
   onVerificationComplete,
 }) => {
   const [running, setRunning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [selectedLevel, setSelectedLevel] = useState<string | null>(null);
 
   const activeProfile = DOMAIN_PROFILES[config.activeDomain];
 
@@ -38,6 +42,7 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
         body: JSON.stringify({
           seed: config.reproducibilitySeed,
           domain: config.activeDomain,
+          files: files.map((f) => ({ name: f.name, content: f.content })),
         }),
       });
       const data = await res.json();
@@ -52,6 +57,7 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
 
   const passedCount = verificationResults.filter((r) => r.status === "passed").length;
   const hasExecuted = verificationResults.some((r) => r.status !== "pending");
+  const selectedRow = verificationResults.find((r) => r.level === selectedLevel) || null;
 
   return (
     <div className="space-y-8">
@@ -61,7 +67,8 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
             Validación Formal & Escalera V1–V7
           </h1>
           <p className="text-sm text-zinc-400">
-            Verificación determinista ejecutada por herramientas y pruebas reales sobre el workspace actual.
+            Verificación determinista ejecutada por compiladores, runners y pruebas reales sobre los{" "}
+            <span className="font-mono text-zinc-200 tabular-nums">{files.length}</span> archivo(s) activos del workspace.
           </p>
         </div>
 
@@ -75,6 +82,7 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
                   {
                     domain: config.activeDomain,
                     seed: config.reproducibilitySeed,
+                    filesChecked: files.map((f) => f.name),
                     verificationDigest,
                     results: verificationResults,
                   }
@@ -180,7 +188,13 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
             </thead>
             <tbody className="divide-y divide-zinc-800/70">
               {verificationResults.map((item) => (
-                <tr key={item.level} className="hover:bg-zinc-900/40">
+                <tr
+                  key={item.level}
+                  onClick={() =>
+                    setSelectedLevel(selectedLevel === item.level ? null : item.level)
+                  }
+                  className="hover:bg-zinc-900/40 cursor-pointer"
+                >
                   <td className="px-4 py-3 font-mono font-semibold text-cyan-300">
                     {item.level}
                   </td>
@@ -192,7 +206,7 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
                   <td className="px-4 py-3 text-right font-mono tabular-nums text-zinc-400">
                     {item.durationMs > 0 ? `${item.durationMs} ms` : "—"}
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className="px-4 py-3 text-right whitespace-nowrap">
                     {item.status === "passed" ? (
                       <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -203,6 +217,11 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
                         <XCircle className="w-3.5 h-3.5" />
                         <span>Fallido</span>
                       </span>
+                    ) : item.status === "skipped" ? (
+                      <span className="inline-flex items-center gap-1 text-amber-400 font-medium">
+                        <MinusCircle className="w-3.5 h-3.5" />
+                        <span>Omitido</span>
+                      </span>
                     ) : (
                       <span className="text-zinc-500">Pendiente</span>
                     )}
@@ -212,6 +231,17 @@ export const VerificationView: React.FC<VerificationViewProps> = ({
             </tbody>
           </table>
         </div>
+
+        {selectedRow && (
+          <div className="px-5 py-3 border-t border-zinc-800 bg-zinc-950/70 text-xs space-y-1">
+            <div className="font-mono text-cyan-300">
+              {selectedRow.level} · {selectedRow.toolUsed} ({selectedRow.mechanism})
+            </div>
+            <div className="font-mono text-zinc-200 whitespace-pre-wrap break-words">
+              {selectedRow.details}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

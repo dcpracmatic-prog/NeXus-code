@@ -109,4 +109,20 @@ export const DIRTY_DOZEN_CASES: DirtyPayloadCase[] = [
     expectedOutcome: "PERMISSION_DENIED",
     ruleGuard: "data.baseUrl.matches('^https://.*')",
   },
+  {
+    id: "DD-13-agent-token-reactivation",
+    collection: "/agentTokens/tok_revoked",
+    operation: "update",
+    payload: { status: "active" },
+    expectedOutcome: "PERMISSION_DENIED",
+    ruleGuard: "existing().status == 'active' && incoming().status == 'revoked'",
+  },
+  {
+    id: "DD-14-agent-token-raw-secret-field",
+    collection: "/agentTokens/tok_new",
+    operation: "create",
+    payload: { ownerId: "user_1", rawSecret: "nxs_live_leak" },
+    expectedOutcome: "PERMISSION_DENIED",
+    ruleGuard: "data.keys().hasOnly([...])",
+  },
 ];

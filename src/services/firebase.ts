@@ -17,6 +17,7 @@ import {
   getDocFromServer,
   getDocs,
   setDoc,
+  updateDoc,
   deleteDoc,
   collection,
   query,
@@ -27,10 +28,12 @@ import {
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
 import {
+  AgentSkillTokenRecord,
   AutoBuildLanguage,
   AutoBuildSessionResult,
   ApiConnector,
   NexusWorkbenchConfig,
+  SkillTokenScope,
   WorkspaceFile,
 } from "../types/nexus";
 
@@ -501,6 +504,87 @@ export async function deleteApiConnectorFromFirestore(connectorId: string): Prom
   const path = `apiConnectors/${safeId}`;
   try {
     await deleteDoc(doc(db, "apiConnectors", safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveAgentTokenMetadataToFirestore(
+  uid: string,
+  params: {
+    tokenId: string;
+    label: string;
+    tokenPrefix: string;
+    tokenHash: string;
+    scope: SkillTokenScope;
+  }
+): Promise<void> {
+  const safeId = sanitizeDocId(params.tokenId);
+  const path = `agentTokens/${safeId}`;
+  try {
+    await setDoc(doc(db, "agentTokens", safeId), {
+      ownerId: uid,
+      label: (params.label || "Agente Externo").trim().slice(0, 80),
+      tokenPrefix: params.tokenPrefix.slice(0, 24),
+      tokenHash: params.tokenHash.slice(0, 100),
+      scope: params.scope,
+      status: "active",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function listUserAgentTokens(uid: string): Promise<AgentSkillTokenRecord[]> {
+  const colPath = "agentTokens";
+  try {
+    const q = query(collection(db, colPath), where("ownerId", "==", uid), limit(25));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const createdAt =
+          data.createdAt instanceof Timestamp ? data.createdAt.toDate().toISOString() : new Date().toISOString();
+        const updatedAt =
+          data.updatedAt instanceof Timestamp ? data.updatedAt.toDate().toISOString() : new Date().toISOString();
+        return {
+          id: d.id,
+          ownerId: data.ownerId,
+          label: data.label,
+          tokenPrefix: data.tokenPrefix,
+          tokenHash: data.tokenHash,
+          scope: data.scope === "verify_only" ? "verify_only" : "full_skill",
+          status: data.status === "revoked" ? "revoked" : "active",
+          createdAt,
+          updatedAt,
+        } as AgentSkillTokenRecord;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+}
+
+export async function revokeAgentTokenInFirestore(tokenId: string): Promise<void> {
+  const safeId = sanitizeDocId(tokenId);
+  const path = `agentTokens/${safeId}`;
+  try {
+    await updateDoc(doc(db, "agentTokens", safeId), {
+      status: "revoked",
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAgentTokenFromFirestore(tokenId: string): Promise<void> {
+  const safeId = sanitizeDocId(tokenId);
+  const path = `agentTokens/${safeId}`;
+  try {
+    await deleteDoc(doc(db, "agentTokens", safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

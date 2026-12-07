@@ -384,6 +384,7 @@ export const AutoWorkView: React.FC<AutoWorkViewProps> = ({
       const maxIterations = 3;
       let finalExecData: any = null;
       let iterationsUsed = 0;
+      let assertionsPreserved = true;
 
       for (let iter = 1; iter <= maxIterations; iter++) {
         if (cancelRef.current) {
@@ -457,6 +458,9 @@ export const AutoWorkView: React.FC<AutoWorkViewProps> = ({
             throw new Error(repairData.error || "Error en la reparación automática.");
           }
 
+          if (repairData.assertionsPreserved === false) {
+            assertionsPreserved = false;
+          }
           currentSolutionCode = repairData.solutionCode;
           currentTestCode = repairData.testCode;
 
@@ -501,6 +505,9 @@ export const AutoWorkView: React.FC<AutoWorkViewProps> = ({
         solutionRanOk: Boolean(finalExecData?.solutionRanOk),
         testsPassed: Boolean(finalExecData?.testsPassed),
         reproducibilityPassed: Boolean(finalExecData?.reproducibilityPassed),
+        securityClean: finalExecData?.securityClean !== false,
+        securityFindings: finalExecData?.securityFindings || [],
+        assertionsPreserved,
         stdout: finalExecData?.stdout || [],
         stderr: finalExecData?.stderr || [],
         declarationResults: finalExecData?.declarationResults || [],
@@ -1154,7 +1161,7 @@ export const AutoWorkView: React.FC<AutoWorkViewProps> = ({
                 </div>
               )}
 
-              <div className="px-4 py-3 border-b border-zinc-800/80 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono tabular-nums bg-zinc-950/50">
+              <div className="px-4 py-3 border-b border-zinc-800/80 grid grid-cols-2 sm:grid-cols-6 gap-3 text-xs font-mono tabular-nums bg-zinc-950/50">
                 <div>
                   <span className="text-zinc-500 block">Lenguaje</span>
                   <span className="text-cyan-300 uppercase">{result.targetLanguage}</span>
@@ -1178,8 +1185,16 @@ export const AutoWorkView: React.FC<AutoWorkViewProps> = ({
                   </span>
                 </div>
                 <div>
-                  <span className="text-zinc-500 block">Iteraciones</span>
-                  <span className="text-zinc-200">{result.iterationsUsed}</span>
+                  <span className="text-zinc-500 block">Seguridad</span>
+                  <span className={result.securityClean !== false ? "text-emerald-400" : "text-red-400"}>
+                    {result.securityClean !== false ? "Limpio" : "Con alertas"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block">Anti-Relajación</span>
+                  <span className={result.assertionsPreserved !== false ? "text-emerald-400" : "text-amber-400"}>
+                    {result.assertionsPreserved !== false ? `Intactas (${result.iterationsUsed} it.)` : "Protegida"}
+                  </span>
                 </div>
               </div>
 
