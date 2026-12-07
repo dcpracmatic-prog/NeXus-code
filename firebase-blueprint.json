@@ -1,0 +1,361 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Public workspace preferences for an authenticated NEXUS engineer (no PII).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "activeDomain": {
+          "type": "string",
+          "enum": ["MORPH", "RR-PF", "HBAG", "TDCP"],
+          "maxLength": 20
+        },
+        "autonomyMode": {
+          "type": "string",
+          "enum": ["controlled", "high", "assisted"],
+          "maxLength": 20
+        },
+        "reproducibilitySeed": {
+          "type": "integer"
+        },
+        "executionStrategy": {
+          "type": "string",
+          "enum": ["hybrid_dynamic", "local_first", "cloud_first"],
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "activeDomain", "autonomyMode", "reproducibilitySeed", "executionStrategy", "createdAt", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Strictly isolated PII record for an authenticated NEXUS user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "AutoBuildRecord": {
+      "title": "AutoBuildRecord",
+      "description": "Persisted auditable autonomous engineering build record owned by a verified user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "targetLanguage": {
+          "type": "string",
+          "enum": ["multi", "python", "node", "typescript", "c", "cpp"],
+          "maxLength": 20
+        },
+        "solutionFilename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "solutionCode": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "testFilename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "testCode": {
+          "type": "string",
+          "maxLength": 32768
+        },
+        "solutionSha256": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "testSha256": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "testsPassed": {
+          "type": "boolean"
+        },
+        "staticCheckPassed": {
+          "type": "boolean"
+        },
+        "reproducibilityPassed": {
+          "type": "boolean"
+        },
+        "iterationsUsed": {
+          "type": "integer"
+        },
+        "installedNpmPackages": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "needs_review"],
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "goal",
+        "targetLanguage",
+        "solutionFilename",
+        "solutionCode",
+        "testFilename",
+        "testCode",
+        "solutionSha256",
+        "testSha256",
+        "completed",
+        "testsPassed",
+        "staticCheckPassed",
+        "reproducibilityPassed",
+        "iterationsUsed",
+        "installedNpmPackages",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceProject": {
+      "title": "WorkspaceProject",
+      "description": "Engineering workspace container owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "activeDomain": {
+          "type": "string",
+          "enum": ["MORPH", "RR-PF", "HBAG", "TDCP"],
+          "maxLength": 20
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "activeDomain", "seed", "createdAt", "updatedAt"]
+    },
+    "WorkspaceFileDoc": {
+      "title": "WorkspaceFileDoc",
+      "description": "Source file stored inside a user's workspace subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "language": {
+          "type": "string",
+          "enum": ["python", "javascript", "typescript", "c", "cpp", "json", "markdown", "text"],
+          "maxLength": 20
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "sha256": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "workspaceId", "name", "language", "content", "sha256", "createdAt", "updatedAt"]
+    },
+    "ApiConnectorDoc": {
+      "title": "ApiConnectorDoc",
+      "description": "Metadata and env-var-based code templates for an external API connector (never raw tokens).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 500,
+          "pattern": "^https://.*"
+        },
+        "authType": {
+          "type": "string",
+          "enum": ["bearer", "apikey", "basic", "oauth2"],
+          "maxLength": 20
+        },
+        "authHeaderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "tokenEnvVar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[A-Z0-9_]+$"
+        },
+        "endpointsDescription": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "tsCode": {
+          "type": "string",
+          "maxLength": 32768
+        },
+        "pyCode": {
+          "type": "string",
+          "maxLength": 32768
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "baseUrl",
+        "authType",
+        "authHeaderName",
+        "tokenEnvVar",
+        "endpointsDescription",
+        "summary",
+        "tsCode",
+        "pyCode",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Authenticated user's public workspace preferences."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Strictly owner-only PII document (email)."
+    },
+    "/autoBuilds/{buildId}": {
+      "schema": { "$ref": "#/entities/AutoBuildRecord" },
+      "description": "Persisted auditable autonomous build records owned by individual users."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceProject" },
+      "description": "User-owned computational engineering workspace."
+    },
+    "/workspaces/{workspaceId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/WorkspaceFileDoc" },
+      "description": "Files stored inside a user's workspace (Master Gate enforces parent ownership)."
+    },
+    "/apiConnectors/{connectorId}": {
+      "schema": { "$ref": "#/entities/ApiConnectorDoc" },
+      "description": "External REST API connector definitions (no raw tokens)."
+    }
+  }
+}

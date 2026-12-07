@@ -1,0 +1,344 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'dcpracmatic@gmail.com'
+      );
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserPublic(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'displayName', 'activeDomain', 'autonomyMode',
+        'reproducibilitySeed', 'executionStrategy', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid', 'displayName', 'activeDomain', 'autonomyMode',
+        'reproducibilitySeed', 'executionStrategy', 'createdAt', 'updatedAt'
+      ])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && isValidId(data.uid)
+      && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+      && data.activeDomain is string && data.activeDomain.size() <= 20 && data.activeDomain in ['MORPH', 'RR-PF', 'HBAG', 'TDCP']
+      && data.autonomyMode is string && data.autonomyMode.size() <= 20 && data.autonomyMode in ['controlled', 'high', 'assisted']
+      && data.reproducibilitySeed is int && data.reproducibilitySeed >= 0 && data.reproducibilitySeed <= 1000000
+      && data.executionStrategy is string && data.executionStrategy.size() <= 30 && data.executionStrategy in ['hybrid_dynamic', 'local_first', 'cloud_first']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+      && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == userId && isValidId(data.uid)
+      && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidNpmPackageList(pkgs) {
+      return pkgs is list
+        && pkgs.size() <= 20
+        && (pkgs.size() == 0 || (pkgs[0] is string && pkgs[0].size() <= 120));
+    }
+
+    function isValidAutoBuild(data) {
+      return data.keys().hasAll([
+        'ownerId', 'goal', 'targetLanguage', 'solutionFilename', 'solutionCode',
+        'testFilename', 'testCode', 'solutionSha256', 'testSha256',
+        'completed', 'testsPassed', 'staticCheckPassed', 'reproducibilityPassed',
+        'iterationsUsed', 'installedNpmPackages', 'status', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'goal', 'targetLanguage', 'solutionFilename', 'solutionCode',
+        'testFilename', 'testCode', 'solutionSha256', 'testSha256',
+        'completed', 'testsPassed', 'staticCheckPassed', 'reproducibilityPassed',
+        'iterationsUsed', 'installedNpmPackages', 'status', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.goal is string && data.goal.size() >= 1 && data.goal.size() <= 2000
+      && data.targetLanguage is string && data.targetLanguage.size() <= 20 && data.targetLanguage in ['multi', 'python', 'node', 'typescript', 'c', 'cpp']
+      && data.solutionFilename is string && data.solutionFilename.size() >= 1 && data.solutionFilename.size() <= 180
+      && data.solutionCode is string && data.solutionCode.size() <= 65536
+      && data.testFilename is string && data.testFilename.size() >= 1 && data.testFilename.size() <= 180
+      && data.testCode is string && data.testCode.size() <= 32768
+      && data.solutionSha256 is string && data.solutionSha256.size() <= 100
+      && data.testSha256 is string && data.testSha256.size() <= 100
+      && data.completed is bool
+      && data.testsPassed is bool
+      && data.staticCheckPassed is bool
+      && data.reproducibilityPassed is bool
+      && data.iterationsUsed is int && data.iterationsUsed >= 1 && data.iterationsUsed <= 10
+      && isValidNpmPackageList(data.installedNpmPackages)
+      && data.status is string && data.status.size() <= 30 && data.status in ['completed', 'needs_review']
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'activeDomain', 'seed', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['ownerId', 'name', 'activeDomain', 'seed', 'createdAt', 'updatedAt'])
+      && isValidId(data.ownerId)
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.activeDomain is string && data.activeDomain.size() <= 20 && data.activeDomain in ['MORPH', 'RR-PF', 'HBAG', 'TDCP']
+      && data.seed is int && data.seed >= 0 && data.seed <= 1000000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceFile(data, workspaceId) {
+      return data.keys().hasAll(['ownerId', 'workspaceId', 'name', 'language', 'content', 'sha256', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['ownerId', 'workspaceId', 'name', 'language', 'content', 'sha256', 'createdAt', 'updatedAt'])
+      && isValidId(data.ownerId)
+      && isValidId(data.workspaceId) && data.workspaceId == workspaceId
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 180
+      && data.language is string && data.language.size() <= 20 && data.language in ['python', 'javascript', 'typescript', 'c', 'cpp', 'json', 'markdown', 'text']
+      && data.content is string && data.content.size() <= 65536
+      && data.sha256 is string && data.sha256.size() <= 100
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidApiConnector(data) {
+      return data.keys().hasAll([
+        'ownerId', 'name', 'baseUrl', 'authType', 'authHeaderName',
+        'tokenEnvVar', 'endpointsDescription', 'summary', 'tsCode', 'pyCode',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'name', 'baseUrl', 'authType', 'authHeaderName',
+        'tokenEnvVar', 'endpointsDescription', 'summary', 'tsCode', 'pyCode',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+      && data.baseUrl is string && data.baseUrl.size() >= 8 && data.baseUrl.size() <= 500 && data.baseUrl.matches('^https://.*')
+      && data.authType is string && data.authType.size() <= 20 && data.authType in ['bearer', 'apikey', 'basic', 'oauth2']
+      && data.authHeaderName is string && data.authHeaderName.size() >= 1 && data.authHeaderName.size() <= 100
+      && data.tokenEnvVar is string && data.tokenEnvVar.size() >= 1 && data.tokenEnvVar.size() <= 80 && data.tokenEnvVar.matches('^[A-Z0-9_]+$')
+      && data.endpointsDescription is string && data.endpointsDescription.size() <= 2000
+      && data.summary is string && data.summary.size() <= 1000
+      && data.tsCode is string && data.tsCode.size() <= 32768
+      && data.pyCode is string && data.pyCode.size() <= 32768
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && request.auth.uid == adminId;
+      allow list, write: if false;
+    }
+
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserPublic(incoming(), userId)
+        && isOwner(userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserPublic(incoming(), userId)
+        && (isAdmin() || isOwner(userId))
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'activeDomain', 'autonomyMode',
+          'reproducibilitySeed', 'executionStrategy', 'updatedAt'
+        ]);
+      allow delete: if isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isAdmin();
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isValidUserPrivate(incoming(), userId)
+          && isOwner(userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'info'
+          && isValidUserPrivate(incoming(), userId)
+          && (isAdmin() || isOwner(userId))
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /autoBuilds/{buildId} {
+      allow get: if isSignedIn() && isValidId(buildId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(buildId)
+        && isValidAutoBuild(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(buildId)
+        && isValidAutoBuild(incoming())
+        && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid
+            && existing().status != 'completed'
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'goal', 'solutionCode', 'testCode', 'solutionSha256', 'testSha256',
+              'completed', 'testsPassed', 'staticCheckPassed', 'reproducibilityPassed',
+              'status', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(buildId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if isSignedIn() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(workspaceId)
+        && isValidWorkspace(incoming())
+        && (isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'activeDomain', 'seed', 'updatedAt'])
+        ));
+      allow delete: if isVerifiedUser() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      match /files/{fileId} {
+        allow get: if isSignedIn()
+          && isValidId(workspaceId)
+          && isValidId(fileId)
+          && (
+            isAdmin() || (
+              existing().ownerId == request.auth.uid
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+            )
+          );
+        allow list: if isSignedIn()
+          && isValidId(workspaceId)
+          && (
+            isAdmin() || (
+              resource.data.ownerId == request.auth.uid
+              && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+            )
+          );
+        allow create: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(fileId)
+          && isValidWorkspaceFile(incoming(), workspaceId)
+          && incoming().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/workspaces/$(workspaceId))
+          && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(fileId)
+          && isValidWorkspaceFile(incoming(), workspaceId)
+          && (isAdmin() || (
+            existing().ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().workspaceId == existing().workspaceId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'language', 'content', 'sha256', 'updatedAt'])
+          ));
+        allow delete: if isVerifiedUser()
+          && isValidId(workspaceId)
+          && isValidId(fileId)
+          && (isAdmin() || (
+            existing().ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+          ));
+      }
+    }
+
+    match /apiConnectors/{connectorId} {
+      allow get: if isSignedIn() && isValidId(connectorId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(connectorId)
+        && isValidApiConnector(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(connectorId)
+        && isValidApiConnector(incoming())
+        && (isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'baseUrl', 'authType', 'authHeaderName',
+            'tokenEnvVar', 'endpointsDescription', 'summary', 'tsCode', 'pyCode', 'updatedAt'
+          ])
+        ));
+      allow delete: if isVerifiedUser() && isValidId(connectorId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

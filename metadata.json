@@ -1,0 +1,8 @@
+{
+  "name": "NEXUS",
+  "description": "Entorno de ingeniería computacional asistido por IA, distribuido, automatizado y verificable con Execution Fabric híbrido, verificación formal y atestación CSG.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
